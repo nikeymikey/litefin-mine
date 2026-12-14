@@ -1,0 +1,30 @@
+{
+  "paging": {
+    "page": 1,
+    "maxPage": 1,
+    "itemsPerPage": 1,
+    "itemsTotal": 1
+  },
+  "packages": [
+    {
+      "id": "tv.mikeytv.app",
+      "title": "MikeyTV",
+      "shortDescription": "MikeyTV Modern build for LG TVs. A Jellyfin client based on Litefin.",
+      "iconUri": "https://raw.githubusercontent.com/nikeymikey/litefin-mine/mikeytv/assets/icon-130.png",
+      "manifest": {
+        "id": "tv.mikeytv.app",
+        "version": "2.12.0",
+        "type": "web",
+        "title": "MikeyTV",
+        "appDescription": "MikeyTV Modern build for LG TVs. A Jellyfin client based on Litefin.",
+        "iconUri": "https://raw.githubusercontent.com/nikeymikey/litefin-mine/mikeytv/assets/icon-130.png",
+        "sourceUrl": "https://github.com/nikeymikey/litefin-mine",
+        "rootRequired": false,
+        "ipkUrl": "https://raw.githubusercontent.com/nikeymikey/litefin-mine/homebrew/MikeyTV-2.12.0-webOS-Modern.ipk",
+        "ipkHash": {
+          "sha256": "3033adb14398e9324b64f02869c32e8fac7122e1f29638ec2074e3345f1cfa53"
+        }
+      }
+    }
+  ]
+}
