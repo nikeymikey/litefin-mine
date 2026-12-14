@@ -102,7 +102,8 @@ jobs:
             echo "keyPassword=$KEY_PASSWORD"
             echo "keyAlias=$KEY_ALIAS"
           } > keystore.properties
-      - run: npm run package:android-universal
+      # Maven Central sometimes rate-limits GitHub's runners (HTTP 429), so retry once.
+      - run: npm run package:android-universal || (sleep 60 && npm run package:android-universal)
       # Smaller APK for low-storage devices. No TV in use here needs the x86 code.
       - name: Make ARM-only APK
         run: |
@@ -131,7 +132,9 @@ jobs:
   publish:
     name: Publish public downloads
     needs: [webos, android]
-    if: github.ref == 'refs/heads/mikeytv'
+    # Publish the webOS packages even if the Android build fails, keeping the
+    # APKs already published, so one platform's failure doesn't hold back the other.
+    if: always() && github.ref == 'refs/heads/mikeytv' && needs.webos.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -140,14 +143,24 @@ jobs:
           name: mikeytv-webos
           path: packages
       - uses: actions/download-artifact@v4
+        if: needs.android.result == 'success'
         with:
           name: mikeytv-android
           path: apk
       # raw.githubusercontent.com allows the cross-origin request Homebrew Channel makes.
-      - run: |
+      - env:
+          ANDROID_RESULT: ${{ needs.android.result }}
+        run: |
           node scripts/generate-homebrew-repo.cjs packages homebrew-out
-          cp apk/MikeyTV-*-Android-*.apk homebrew-out/MikeyTV.apk
-          cp apk/MikeyTV-arm.apk homebrew-out/MikeyTV-arm.apk
+          if [ "$ANDROID_RESULT" = success ]; then
+            cp apk/MikeyTV-*-Android-*.apk homebrew-out/MikeyTV.apk
+            cp apk/MikeyTV-arm.apk homebrew-out/MikeyTV-arm.apk
+          else
+            echo "::warning::Android build did not succeed. Keeping the APKs already published."
+            BASE="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/homebrew"
+            curl -fsSL -o homebrew-out/MikeyTV.apk "$BASE/MikeyTV.apk"
+            curl -fsSL -o homebrew-out/MikeyTV-arm.apk "$BASE/MikeyTV-arm.apk"
+          fi
           cd homebrew-out
           git init -q -b homebrew
           git config user.name "github-actions[bot]"
