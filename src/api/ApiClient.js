@@ -18,6 +18,8 @@ import { i18n } from '../utils/i18n.js';
 import { customHeaders } from '../utils/CustomHeaders.js';
 // Centralized platform info utility
 import { platformInfo } from '../utils/PlatformInfo.js';
+import { idleGate } from '../utils/IdleGate.js';
+import { PlayerSettings } from '../utils/PlayerSettings.js';
 
 const log = logger.create('ApiClient');
 
@@ -35,8 +37,44 @@ export class ServerUnreachableError extends Error {
 // API request timeout (ms)
 const REQUEST_TIMEOUT = 30000; // Increased from 10s to 30s for weaker hardware (Tizen/WebOS)
 
+// Early slow-start WOL probe thresholds (ms)
+// When WOL-on-timeout is enabled, we keep the 30s budget for genuinely slow
+// queries on weak TV hardware, but probe /System/Info/Public after 3s so a
+// sleeping server is detected and woken in ~5s instead of waiting 30-60s.
+const WOL_EARLY_PROBE_DELAY_MS = 3000;
+const WOL_EARLY_PROBE_TIMEOUT_MS = 2000;
+const WOL_SPECULATIVE_IDLE_MS = 60000;
+const WOL_SPECULATIVE_COOLDOWN_MS = 15000;
+
 // Plugin Id of the Litefin server companion plugin (fixed in its Plugin.cs, without dashes)
 const LITEFIN_COMPANION_PLUGIN_ID = 'f5c68360ca474648b47c3da5f112aa8f';
+
+/**
+ * Returns a comma-separated string of rating fields to append to API requests
+ * when the card ratings feature is active. Returns an empty string when the
+ * preference is off so no extra bandwidth is ever wasted.
+ *
+ * Both CommunityRating (Jellyfin score) and CriticRating (Rotten Tomatoes %)
+ * are requested together because the user may switch sources in settings at
+ * any time without triggering a fresh API call — the data must already be
+ * in the payload.
+ *
+ * @returns {string} Comma-prefixed fields to splice into a Fields param, or ''
+ */
+function getRatingFields() {
+    return storage.getItem('pref:cardRatingsEnabled') === 'true' ? ',CommunityRating,CriticRating' : '';
+}
+
+/**
+ * Natural aspect ratios (height / width) for Jellyfin image types.
+ * Used to derive a bounded `maxHeight` whenever a caller only supplies
+ * `maxWidth`, so the server never streams an unbounded source texture that
+ * the 1080p TV WebView would have to allocate and downscale on the main thread.
+ */
+const IMAGE_ASPECT_RATIOS = {
+    Primary: 1.5, // 2:3 poster; taller artwork is downscaled, squarer art is untouched
+    Thumb: 9 / 16 // 16:9
+};
 
 /**
  * Determine whether the host JavaScript environment provides native fetch cancellation.
@@ -256,6 +294,19 @@ export class ApiClient {
         // Prevents burst duplicate network requests during boot and navigation
         this._userViewsPromise = null;
         this._reportCapabilitiesPromise = null;
+
+        // Shared in-flight Wake-on-LAN timeout recovery promise so concurrent
+        // failing requests coalesce onto one magic packet + probe loop instead
+        // of aborting each other's WOL dispatch or racing api:offline.
+        this._wolRecoveryPromise = null;
+
+        // Timestamp of the last confirmed server response (used to detect idle
+        // gaps where the server may have entered sleep while the app stayed open).
+        this._lastSuccessfulResponseAt = 0;
+
+        // Timestamp of the last speculative Wake-on-LAN packet dispatch to
+        // prevent burst requests or rapid resume events from spamming UDP packets.
+        this._lastSpeculativeWolAt = 0;
     }
 
     // ========================================================================
@@ -684,7 +735,18 @@ export class ApiClient {
 
         log.debug(`${method} ${endpoint}`);
 
+        const wolTimeoutEnabled = storage.getItem('pref:enableWolOnTimeout') === 'true';
+        const wolMac = storage.getItem('pref:wolMacAddress');
+        let wolEarlyAborted = false;
+
         try {
+            // If the app has been idle long enough for the server to sleep, fire
+            // a speculative WOL packet in parallel with this request so wake-up
+            // begins immediately instead of waiting for a timeout.
+            if (wolTimeoutEnabled && wolMac && !options._isWolTimeoutRetry && !options.keepalive) {
+                this.maybeSendSpeculativeWol('idle-request');
+            }
+
             // Create abort controller for timeout
             // Support per-request timeout override via options.timeout
             // Note: keepalive requests must not attach an AbortSignal in older
@@ -692,8 +754,54 @@ export class ApiClient {
             const timeout = options.timeout || (options.keepalive ? 0 : REQUEST_TIMEOUT);
             const controller = new AbortController();
             let timeoutId = null;
+            let wolEarlyProbeTimer = null;
+            let requestSettled = false;
             if (timeout) {
                 fetchOptions.signal = controller.signal;
+            }
+
+            // =================================================================
+            // EARLY SLOW-START WOL PROBE
+            // =================================================================
+            // Keep the 30s timeout for genuinely slow queries on weak TV hardware,
+            // but if WOL-on-timeout is enabled and no response arrives within 3s,
+            // run a fast 2s /System/Info/Public health check. If the server is
+            // awake, let the request keep its full 30s budget; if it is asleep,
+            // abort immediately so WOL recovery starts in ~5s instead of 30-60s.
+            // =================================================================
+            if (
+                wolTimeoutEnabled &&
+                wolMac &&
+                timeout > WOL_EARLY_PROBE_DELAY_MS + WOL_EARLY_PROBE_TIMEOUT_MS &&
+                !options._isWolTimeoutRetry &&
+                !options.keepalive
+            ) {
+                wolEarlyProbeTimer = setTimeout(async () => {
+                    if (requestSettled) return;
+
+                    // If another concurrent request already started WOL recovery,
+                    // abort immediately to coalesce onto that recovery promise.
+                    if (this._wolRecoveryPromise) {
+                        wolEarlyAborted = true;
+                        try {
+                            controller.abort();
+                        } catch (_) {}
+                        return;
+                    }
+
+                    const isOnline = await this._probeServerOnline(WOL_EARLY_PROBE_TIMEOUT_MS);
+                    if (requestSettled) return;
+
+                    if (!isOnline) {
+                        log.info(
+                            `Early WOL probe failed for ${method} ${endpoint} — aborting stalled request to wake server`
+                        );
+                        wolEarlyAborted = true;
+                        try {
+                            controller.abort();
+                        } catch (_) {}
+                    }
+                }, WOL_EARLY_PROBE_DELAY_MS);
             }
 
             log.debug(`Fetching ${url} (timeout: ${timeout || 'none'}ms)...`);
@@ -713,7 +821,9 @@ export class ApiClient {
                              * If keepalive was active and threw a TypeError, fall back to a standard fetch without keepalive.
                              */
                             if (fetchOptions.keepalive && fetchErr instanceof TypeError) {
-                                log.warn(`Fetch with keepalive failed (${fetchErr.message}); retrying without keepalive...`);
+                                log.warn(
+                                    `Fetch with keepalive failed (${fetchErr.message}); retrying without keepalive...`
+                                );
                                 delete fetchOptions.keepalive;
                                 return await fetch(url, fetchOptions);
                             }
@@ -743,6 +853,11 @@ export class ApiClient {
                     response = await executeXhrRequest(url, fetchOptions, timeout, controller);
                 }
             } finally {
+                requestSettled = true;
+                if (wolEarlyProbeTimer) {
+                    clearTimeout(wolEarlyProbeTimer);
+                    wolEarlyProbeTimer = null;
+                }
                 if (timeoutId) {
                     clearTimeout(timeoutId);
                     timeoutId = null;
@@ -751,6 +866,7 @@ export class ApiClient {
 
             // Handle 304 Not Modified — return cached response body
             if (response.status === 304 && etagEntry) {
+                this._lastSuccessfulResponseAt = Date.now();
                 log.debug(`304 ${endpoint} — returning cached response`);
                 return etagEntry.body;
             }
@@ -770,6 +886,9 @@ export class ApiClient {
                 const error = await this._handleError(response, endpoint, options);
                 throw error;
             }
+
+            // Server responded with a 2xx status — record activity timestamp
+            this._lastSuccessfulResponseAt = Date.now();
 
             // Handle 204 No Content (common for session reporting endpoints)
             if (response.status === 204) {
@@ -823,6 +942,15 @@ export class ApiClient {
                 }
             }
 
+            // Immediately abort any background Wake-on-LAN retry loop when
+            // health checks or user profile requests confirm the server is awake
+            if (
+                _activeWolAbortController &&
+                (endpoint.includes('/System/Info/Public') || endpoint.includes('/Users/'))
+            ) {
+                cancelWakeOnLan();
+            }
+
             return body;
         } catch (error) {
             // Handle Network Errors (DNS, Connection Refused, Offline) or Timeout
@@ -836,10 +964,27 @@ export class ApiClient {
             // after long video playback or router conntrack idle timeouts), perform a
             // single immediate retry on a fresh connection. Aborting the previous request
             // closed the dead socket, allowing the retry to succeed instantly.
+            //
+            // Guard: If an early WOL probe already confirmed the server is asleep, skip
+            // the fresh-connection retry and go straight to WOL recovery. Likewise,
+            // when WOL-on-timeout is enabled, verify the server is reachable before
+            // spending another full timeout cycle on a blind GET retry.
             // =========================================================================
-            if ((isTimeout || isNetworkError) && !isRetry && method === 'GET' && !options._isWolTimeoutRetry) {
-                log.info(`GET ${endpoint} timed out or stalled on socket; retrying on fresh connection...`);
-                return this.request(endpoint, options, true);
+            if (
+                (isTimeout || isNetworkError) &&
+                !isRetry &&
+                method === 'GET' &&
+                !options._isWolTimeoutRetry &&
+                !wolEarlyAborted
+            ) {
+                let shouldRetryStaleSocket = true;
+                if (wolTimeoutEnabled && wolMac) {
+                    shouldRetryStaleSocket = await this._probeServerOnline(WOL_EARLY_PROBE_TIMEOUT_MS);
+                }
+                if (shouldRetryStaleSocket) {
+                    log.info(`GET ${endpoint} timed out or stalled on socket; retrying on fresh connection...`);
+                    return this.request(endpoint, options, true);
+                }
             }
 
             if (isTimeout || isNetworkError) {
@@ -861,52 +1006,20 @@ export class ApiClient {
                 // WAKE-ON-LAN ON REQUEST TIMEOUT / UNREACHABLE RETRY
                 // =============================================================
                 // If the user has enabled Wake-on-LAN on timeout and provided
-                // a valid MAC address, send a magic packet and retry the probe.
+                // a valid MAC address, broadcast a magic packet (coalesced
+                // across concurrent requests) and retry once the server wakes.
                 // =============================================================
-                const wolTimeoutEnabled = storage.getItem('pref:enableWolOnTimeout') === 'true';
-                const wolMac = storage.getItem('pref:wolMacAddress');
-
                 if (wolTimeoutEnabled && wolMac && !options._isWolTimeoutRetry) {
                     log.info(
                         `Request failed/timed out. Wake-on-LAN on timeout active. Broadcasting packet to ${wolMac}...`
                     );
 
                     try {
-                        // Send Wake-on-LAN Magic Packet
-                        sendWakeOnLan(wolMac).catch((wolErr) =>
-                            log.warn('Failed to send WOL packet on timeout:', wolErr)
-                        );
-
-                        // Retry loop: probe server status every 3s (up to 25 attempts / ~90s if Extended Wait is active)
-                        const extendedWait = storage.getItem('pref:enableWolExtendedWait') === 'true';
-                        const maxAttempts = extendedWait ? 25 : 5;
-                        const retryDelayMs = 3000;
-
-                        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-                            log.info(`Probing server status post-WOL (attempt ${attempt}/${maxAttempts})...`);
-                            await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
-
-                            try {
-                                const testUrl = `${this._serverUrl}/System/Info/Public`;
-                                const testRes = await fetch(testUrl, {
-                                    method: 'GET',
-                                    headers: { Accept: 'application/json' }
-                                });
-
-                                if (testRes.ok) {
-                                    log.info('Server responded to status probe! Re-executing failed API request...');
-                                    // Re-run original request with _isWolTimeoutRetry flag set to prevent recursion loops
-                                    return await this.request(
-                                        endpoint,
-                                        { ...options, _isWolTimeoutRetry: true },
-                                        isRetry
-                                    );
-                                }
-                            } catch (probeErr) {
-                                log.debug(
-                                    `Server status probe ${attempt}/${maxAttempts} failed — server still booting...`
-                                );
-                            }
+                        const serverRecovered = await this._recoverServerViaWol(wolMac);
+                        if (serverRecovered) {
+                            log.info('Server responded to status probe! Re-executing failed API request...');
+                            // Re-run original request with _isWolTimeoutRetry flag set to prevent recursion loops
+                            return await this.request(endpoint, { ...options, _isWolTimeoutRetry: true }, isRetry);
                         }
                     } catch (wolCycleErr) {
                         log.warn('Error during WOL timeout recovery cycle:', wolCycleErr);
@@ -918,7 +1031,11 @@ export class ApiClient {
                         ? ' If using Cloudflare Access, verify that CORS is enabled in your Zero Trust Application settings and that the custom headers are allowed.'
                         : ' Please check your network and server status.';
                 const networkError = new ServerUnreachableError(`${msg}.${extraHint}`);
-                eventBus.emit('api:offline', { url: this._serverUrl, isTimeout });
+                // Allow caller-controlled probes (such as AuthManager boot WOL loops)
+                // to handle unreachability locally without triggering global /offline routing.
+                if (!options.suppressOfflineEvent) {
+                    eventBus.emit('api:offline', { url: this._serverUrl, isTimeout });
+                }
                 throw networkError;
             }
 
@@ -933,6 +1050,151 @@ export class ApiClient {
             }
             throw error;
         }
+    }
+
+    /**
+     * Probe /System/Info/Public with a bounded timeout to check if the server
+     * has finished waking up. Avoids bare fetch() hanging for OS TCP timeouts
+     * when packets to a sleeping host are silently dropped.
+     *
+     * @param {number} [timeoutMs=3000] - Maximum time to wait for a probe response
+     * @returns {Promise<boolean>} True if the server responded with HTTP 2xx
+     * @private
+     */
+    async _probeServerOnline(timeoutMs = 3000) {
+        const testUrl = `${this._serverUrl}/System/Info/Public`;
+        const probeHeaders = { Accept: 'application/json' };
+        const controller = new AbortController();
+        let timeoutId = null;
+
+        try {
+            let testRes;
+            if (HAS_NATIVE_FETCH_ABORT) {
+                // Race native fetch against an explicit abort timer
+                const timeoutPromise = new Promise((_, reject) => {
+                    timeoutId = setTimeout(() => {
+                        try {
+                            controller.abort();
+                        } catch (_) {}
+                        const err = new Error(`Probe timed out after ${timeoutMs}ms`);
+                        err.name = 'AbortError';
+                        reject(err);
+                    }, timeoutMs);
+                });
+                testRes = await Promise.race([
+                    fetch(testUrl, {
+                        method: 'GET',
+                        headers: probeHeaders,
+                        signal: controller.signal
+                    }),
+                    timeoutPromise
+                ]);
+            } else {
+                // Legacy TV runtimes without AbortSignal support use XHR for socket-level abort
+                testRes = await executeXhrRequest(
+                    testUrl,
+                    { method: 'GET', headers: probeHeaders },
+                    timeoutMs,
+                    controller
+                );
+            }
+            const isOnline = Boolean(testRes && testRes.ok);
+            if (isOnline) {
+                this._lastSuccessfulResponseAt = Date.now();
+            }
+            return isOnline;
+        } catch (_) {
+            return false;
+        } finally {
+            if (timeoutId) {
+                clearTimeout(timeoutId);
+                timeoutId = null;
+            }
+        }
+    }
+
+    /**
+     * Dispatch a non-blocking speculative Wake-on-LAN magic packet when the app
+     * has been idle or backgrounded long enough that the server may have gone
+     * to sleep. A UDP magic packet is harmless if the server is already awake,
+     * and eliminates the timeout wait on the next user interaction.
+     *
+     * @param {string} [reason='idle'] - Diagnostic label for logging
+     */
+    maybeSendSpeculativeWol(reason = 'idle') {
+        // Only fire when WOL-on-timeout is configured with a target MAC and server URL
+        if (!this._serverUrl || this._wolRecoveryPromise) {
+            return;
+        }
+        const wolTimeoutEnabled = storage.getItem('pref:enableWolOnTimeout') === 'true';
+        const wolMac = storage.getItem('pref:wolMacAddress');
+        if (!wolTimeoutEnabled || !wolMac) {
+            return;
+        }
+
+        const now = Date.now();
+        // Enforce a cooldown so burst requests on navigation/resume only send one packet
+        if (now - this._lastSpeculativeWolAt < WOL_SPECULATIVE_COOLDOWN_MS) {
+            return;
+        }
+
+        // Skip if we heard back from the server recently — it is almost certainly awake
+        if (this._lastSuccessfulResponseAt && now - this._lastSuccessfulResponseAt < WOL_SPECULATIVE_IDLE_MS) {
+            return;
+        }
+
+        this._lastSpeculativeWolAt = now;
+        log.info(`Dispatching speculative WOL (${reason}) to ${wolMac}...`);
+        sendWakeOnLan(wolMac, { urgent: true }).catch((wolErr) =>
+            log.warn(`Speculative WOL (${reason}) failed:`, wolErr)
+        );
+    }
+
+    /**
+     * Coalesce Wake-on-LAN recovery across concurrent failing requests.
+     * Ensures only one urgent magic packet and status-polling loop runs at a
+     * time so sibling requests do not abort each other's WOL dispatch.
+     *
+     * @param {string} wolMac - Target server MAC address
+     * @returns {Promise<boolean>} True if the server came back online
+     * @private
+     */
+    async _recoverServerViaWol(wolMac) {
+        if (this._wolRecoveryPromise) {
+            return this._wolRecoveryPromise;
+        }
+
+        this._wolRecoveryPromise = (async () => {
+            try {
+                // Mark urgent so companion services (e.g. Tizen ytresolver) launch immediately
+                sendWakeOnLan(wolMac, { urgent: true }).catch((wolErr) =>
+                    log.warn('Failed to send WOL packet on timeout:', wolErr)
+                );
+
+                // Probe server status every 3s (up to 25 attempts / ~90s if Extended Wait is active)
+                const extendedWait = storage.getItem('pref:enableWolExtendedWait') === 'true';
+                const maxAttempts = extendedWait ? 25 : 5;
+                const retryDelayMs = 3000;
+
+                for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                    log.info(`Probing server status post-WOL (attempt ${attempt}/${maxAttempts})...`);
+                    await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+
+                    const isOnline = await this._probeServerOnline(3000);
+                    if (isOnline) {
+                        return true;
+                    }
+
+                    log.debug(`Server status probe ${attempt}/${maxAttempts} failed — server still booting...`);
+                }
+
+                return false;
+            } finally {
+                this._wolRecoveryPromise = null;
+            }
+        })();
+
+        return this._wolRecoveryPromise;
     }
 
     /**
@@ -1368,8 +1630,10 @@ export class ApiClient {
         const defaults = {
             // Default item count per library row configured via user settings
             Limit: defaultLimit,
-            // Request tags, backdrop, and series metadata needed for home card representation
-            Fields: 'BackdropImageTags,ParentBackdropImageTags,Tags,Status,EndDate,SeriesPrimaryImageTag',
+            // Request tags, backdrop, and series metadata needed for home card representation.
+            // Rating fields (CommunityRating/CriticRating) are appended when the card rating
+            // badge feature is enabled so the badge has the data it needs to render.
+            Fields: `BackdropImageTags,ParentBackdropImageTags,Tags,Status,EndDate,SeriesPrimaryImageTag${getRatingFields()}`,
             ImageTypeLimit: 1,
             EnableImageTypes: 'Primary,Backdrop,Thumb',
             ParentId: parentId
@@ -1404,8 +1668,11 @@ export class ApiClient {
             // Fetch items up to the user-selected row item limit
             Limit: defaultLimit,
             Recursive: true,
-            // Include Tags so game ROM items can be identified with platform badges and progress bar suppression
-            Fields: 'SeriesThumbImageTag,ParentThumbImageTag,BackdropImageTags,ParentBackdropImageTags,Tags',
+            // Request comprehensive metadata fields for card presentation.
+            // Includes SeriesPrimaryImageTag for fallback posters when episodes lack dedicated thumbnails.
+            // Includes MediaSources and MediaStreams for anime markers and audio badges.
+            // Rating fields are appended when the card rating badge feature is enabled.
+            Fields: `SeriesId,SeriesPrimaryImageTag,SeriesThumbImageTag,ParentThumbImageTag,BackdropImageTags,ParentBackdropImageTags,Tags,Genres,MediaSources,MediaStreams${getRatingFields()}`,
             ImageTypeLimit: 1,
             EnableImageTypes: 'Primary,Backdrop,Thumb',
             EnableTotalRecordCount: false,
@@ -1476,6 +1743,40 @@ export class ApiClient {
      *
      * When the Litefin server plugin is not installed, downstream callers
     /**
+     * Persist the companion plugin availability hint per server so cold-boot
+     * row prefetching knows whether /Litefin/MergedRows/ContinueAndNextUp can
+     * be used before the async /Litefin/Hero probe resolves.
+     * Uses the global serverPlugin:available: prefix so StorageService flushes
+     * it immediately and BackupTab excludes it from user backups.
+     *
+     * @param {boolean} isAvailable - Confirmed companion plugin state
+     * @private
+     */
+    _persistLitefinPluginAvailability(isAvailable) {
+        if (!this._serverUrl) return;
+        storage.setItem(`serverPlugin:available:litefin:${this._serverUrl}`, String(Boolean(isAvailable)));
+    }
+
+    /**
+     * Synchronously report whether the Litefin server companion plugin is known
+     * to be installed on the active server. Checks the live in-session probe
+     * result first, then falls back to the persisted server-scoped hint.
+     *
+     * @returns {boolean} True if companion plugin availability is confirmed or persisted
+     */
+    hasKnownLitefinPlugin() {
+        // Prefer the live in-session probe result whenever already resolved
+        if (this._hasLitefinServerPlugin !== null) {
+            return this._hasLitefinServerPlugin === true;
+        }
+        if (!this._serverUrl) {
+            return false;
+        }
+        // Fall back to the persisted per-server hint across cold boots
+        return storage.getItem(`serverPlugin:available:litefin:${this._serverUrl}`) === 'true';
+    }
+
+    /**
      * Checks if the Litefin companion server plugin is installed, enabled, and active on the Jellyfin server.
      * Caches the result after the initial check so downstream calls can
      * immediately bypass all /Litefin/* endpoints and seamlessly fall back to
@@ -1487,6 +1788,9 @@ export class ApiClient {
     async isLitefinPluginAvailable(force = false) {
         if (force) {
             this._hasLitefinServerPlugin = null;
+            if (this._serverUrl) {
+                storage.removeItem(`serverPlugin:available:litefin:${this._serverUrl}`);
+            }
         }
 
         // 1. Return cached evaluation immediately if already resolved
@@ -1530,6 +1834,7 @@ export class ApiClient {
                                 return matchesId && isActive;
                             });
                             this._hasLitefinServerPlugin = match;
+                            this._persistLitefinPluginAvailability(match);
                             log.info(
                                 `Litefin server companion plugin ${match ? 'detected & active' : 'not present or disabled'} via admin registry`
                             );
@@ -1546,6 +1851,7 @@ export class ApiClient {
                 // The Litefin Client web plugin answers unknown /Litefin/* paths with index.html
                 const isAvailable = Array.isArray(probeResult?.Items);
                 this._hasLitefinServerPlugin = isAvailable;
+                this._persistLitefinPluginAvailability(isAvailable);
                 log.info(
                     `Litefin server companion plugin ${isAvailable ? 'is installed and accessible' : 'not found'}`
                 );
@@ -1557,11 +1863,13 @@ export class ApiClient {
                         'Litefin server companion plugin is not installed or disabled — using native Jellyfin routes'
                     );
                     this._hasLitefinServerPlugin = false;
+                    this._persistLitefinPluginAvailability(false);
                     return false;
                 }
                 // 403 / 401 indicates endpoint exists on server but user is not authorized
                 if (err.status === 403 || err.status === 401) {
                     this._hasLitefinServerPlugin = true;
+                    this._persistLitefinPluginAvailability(true);
                     return true;
                 }
                 // Network or unexpected error — return false without permanently caching
@@ -1651,7 +1959,13 @@ export class ApiClient {
         const defaults = {
             UserId: this._userId,
             Limit: 24,
-            Fields: 'Overview,RunTimeTicks,CommunityRating,PremiereDate,IndexNumber,ParentIndexNumber,SeriesThumbImageTag,ParentThumbImageTag,BackdropImageTags,ParentBackdropImageTags,MediaSources,MediaStreams,Width,Height,UserData',
+            // Include already-watched episodes in Next Up when the user enabled rewatching.
+            EnableRewatching: Boolean(PlayerSettings.get('enableRewatchingInNextUp')),
+            // Request essential item metadata for next-up episode presentation.
+            // Includes SeriesPrimaryImageTag so landscape cards can fall back to the series poster if needed.
+            // Includes MediaSources, MediaStreams, and tags for audio/video badges and spoiler handling.
+            // CommunityRating is always included; CriticRating is appended when card rating badges are on.
+            Fields: `SeriesId,SeriesPrimaryImageTag,Overview,RunTimeTicks,CommunityRating,PremiereDate,IndexNumber,ParentIndexNumber,SeriesThumbImageTag,ParentThumbImageTag,BackdropImageTags,ParentBackdropImageTags,Tags,Genres,MediaSources,MediaStreams,Width,Height,UserData${storage.getItem('pref:cardRatingsEnabled') === 'true' ? ',CriticRating' : ''}`,
             ImageTypeLimit: 1,
             EnableImageTypes: 'Primary,Backdrop,Thumb'
         };
@@ -1731,7 +2045,7 @@ export class ApiClient {
             cache: 'no-store',
             headers: {
                 'Cache-Control': 'no-cache, no-store, must-revalidate',
-                'Pragma': 'no-cache',
+                Pragma: 'no-cache',
                 ...(options.headers || {})
             },
             ...options
@@ -1955,9 +2269,13 @@ export class ApiClient {
     }
 
     async getSimilar(itemId, params = {}) {
+        const ratingFields = getRatingFields();
         const defaults = {
             UserId: this._userId,
-            Limit: 12
+            Limit: 12,
+            // Request rating fields when the card rating badge feature is enabled,
+            // so the similar-items row can render badges consistently.
+            ...(ratingFields ? { Fields: ratingFields.replace(/^,/, '') } : {})
         };
 
         return this.get(`/Items/${itemId}/Similar`, { ...defaults, ...params });
@@ -1974,7 +2292,8 @@ export class ApiClient {
         // Omit SeasonId to get episodes across all seasons (cross-season navigation)
         return this.get(`/Shows/${seriesId}/Episodes`, {
             UserId: this._userId,
-            Fields: 'Overview,RunTimeTicks,Chapters,MediaSources,MediaStreams,Width,Height,UserData',
+            // Include SeriesId, MediaSources, MediaStreams, Tags, and Genres for accurate anime marker and audio classification
+            Fields: 'Overview,RunTimeTicks,Chapters,MediaSources,MediaStreams,Width,Height,UserData,SeriesId,Tags,Genres',
             IsVirtualUnaired: false,
             IsMissing: false,
             Limit: 100,
@@ -2451,7 +2770,15 @@ export class ApiClient {
 
         // Map max constraints
         if (options.maxWidth) params.append('maxWidth', options.maxWidth);
-        if (options.maxHeight) params.append('maxHeight', options.maxHeight);
+        if (options.maxHeight) {
+            params.append('maxHeight', options.maxHeight);
+        } else if (options.maxWidth) {
+            // Derive a height bound from the image type when only a width is given
+            const aspectRatio = IMAGE_ASPECT_RATIOS[imageType];
+            if (aspectRatio) {
+                params.append('maxHeight', Math.round(options.maxWidth * aspectRatio));
+            }
+        }
 
         // Map fill constraints (contain style aspect preservation)
         if (options.fillWidth) params.append('fillWidth', options.fillWidth);
@@ -3493,14 +3820,12 @@ export function testServer(address, timeout = 1000, parentSignal = null, headers
 
 /**
  * Checks whether the current runtime environment is a Tauri application shell.
- * Returns true on Windows, macOS, Linux, and Android TV running via Tauri.
+ * Delegates to centralized platformInfo single source of truth.
  *
  * @returns {boolean} True if running under Tauri runtime.
  */
 function _isTauriRuntime() {
-    return (
-        typeof window !== 'undefined' && !!(window.__TAURI__ || window.__TAURI_METADATA__ || window.__TAURI_INTERNALS__)
-    );
+    return platformInfo.isTauri;
 }
 
 /**
@@ -3808,6 +4133,33 @@ async function _discoverViaLunaService(onServerFound) {
 }
 
 /**
+ * ============================================================================
+ * Wake-on-LAN Controller & Dispatch
+ * ============================================================================
+ */
+
+/**
+ * Active AbortController governing in-flight Wake-on-LAN companion service requests.
+ * Allows instant cancellation of the 6-attempt retry loop as soon as the Jellyfin
+ * server responds successfully to any request.
+ * @type {AbortController|null}
+ */
+let _activeWolAbortController = null;
+
+/**
+ * Immediately cancels any in-flight Wake-on-LAN requests and background HTTP proxy retries.
+ * Called automatically when server health checks (/System/Info/Public) or user authentication
+ * calls succeed, preventing redundant localhost:8123 network attempts.
+ */
+export function cancelWakeOnLan() {
+    if (_activeWolAbortController) {
+        log.info('Server confirmed awake — cancelling pending Wake-on-LAN retry loop');
+        _activeWolAbortController.abort();
+        _activeWolAbortController = null;
+    }
+}
+
+/**
  * Send Wake-on-LAN Magic Packet via background service
  * ============================================================================
  * Initiates a request to the local Node.js companion service to broadcast
@@ -3816,15 +4168,28 @@ async function _discoverViaLunaService(onServerFound) {
  * proxy is active.
  * ============================================================================
  * @param {string} macAddress - Target server MAC address (e.g., '00:11:22:33:44:55')
+ * @param {Object} [options={}] - Execution options
+ * @param {boolean} [options.urgent=false] - When true (e.g. server probe failed/timed out),
+ *                                           pre-launches companion service immediately.
  * @returns {Promise<boolean>} True if the magic packet was successfully dispatched
  */
-export async function sendWakeOnLan(macAddress) {
+export async function sendWakeOnLan(macAddress, options = {}) {
     if (!macAddress) {
         log.warn('Wake-on-LAN requested, but no MAC address was provided');
         return false;
     }
 
-    log.info(`Initiating Wake-on-LAN command for MAC: ${macAddress}`);
+    // Determine whether this WOL dispatch is actively required due to a failed probe
+    const isUrgent = options.urgent === true || options._isWolTimeoutRetry === true;
+
+    // Reset or instantiate active AbortController for this WOL lifecycle
+    if (_activeWolAbortController) {
+        _activeWolAbortController.abort();
+    }
+    _activeWolAbortController = new AbortController();
+    const abortSignal = _activeWolAbortController.signal;
+
+    log.info(`Initiating Wake-on-LAN command for MAC: ${macAddress} (urgent: ${isUrgent})`);
 
     // 1. Tauri platform: native Rust UDP Magic Packet broadcast
     if (_isTauriRuntime()) {
@@ -3896,19 +4261,41 @@ export async function sendWakeOnLan(macAddress) {
     const bgEnabled = PlayerSettings.get('enableBackgroundService') !== false;
 
     if (bgEnabled) {
-        // Pre-launch ytresolver background service on Tizen if needed
-        if (typeof tizen !== 'undefined') {
+        // Abort early if the server was already detected online
+        if (abortSignal.aborted) {
+            log.info('Wake-on-LAN cancelled prior to Tizen companion service dispatch');
+            return false;
+        }
+
+        // Helper function to launch the ytresolver companion service
+        const launchYtResolver = () => {
+            if (!platformInfo.isTizen || typeof tizen === 'undefined') return;
             try {
                 const appId = tizen.application.getCurrentApplication().appInfo.id;
                 const pkgId = appId.split('.')[0];
                 log.info(`Platform Tizen: Pre-launching ytresolver background service: ${pkgId}.ytresolver`);
                 tizen.application.launch(pkgId + '.ytresolver');
-
-                // Allow a brief 500ms delay for the service to bind port and start listening
-                await new Promise((resolve) => setTimeout(resolve, 500));
             } catch (preLaunchErr) {
                 log.warn('Failed to pre-launch Tizen background service for WOL:', preLaunchErr);
             }
+        };
+
+        // Gate ytresolver companion service launch:
+        // When WOL is actively needed (probe failed/timed out), launch immediately.
+        // For general background pre-launches, defer behind idleGate so it does not
+        // contend with boot rendering or user navigation.
+        if (isUrgent) {
+            launchYtResolver();
+            // Allow a brief 500ms delay for the service to bind port and start listening
+            await new Promise((resolve) => setTimeout(resolve, 500));
+        } else {
+            idleGate.runWhenIdle(launchYtResolver, 5000, 0);
+        }
+
+        // Abort early if cancellation arrived during the startup delay
+        if (abortSignal.aborted) {
+            log.info('Wake-on-LAN cancelled prior to HTTP proxy request dispatch');
+            return false;
         }
 
         log.info('Dispatching WOL request to local HTTP proxy on port 8123');
@@ -3917,10 +4304,17 @@ export async function sendWakeOnLan(macAddress) {
         const httpRetryDelayMs = 600;
 
         for (let attempt = 1; attempt <= maxHttpRetries; attempt++) {
+            // Check abort signal before starting each attempt
+            if (abortSignal.aborted) {
+                log.info(`WOL HTTP retry loop aborted at attempt ${attempt}/${maxHttpRetries} (server already awake)`);
+                return false;
+            }
+
             try {
                 const res = await fetch(url, {
                     method: 'POST',
-                    timeout: 3000
+                    timeout: 3000,
+                    signal: abortSignal
                 });
                 const data = await res.json();
                 log.info(`Local HTTP WOL response received (attempt ${attempt}/${maxHttpRetries}):`, data);
@@ -3928,6 +4322,10 @@ export async function sendWakeOnLan(macAddress) {
                     return true;
                 }
             } catch (fetchErr) {
+                if (abortSignal.aborted) {
+                    log.info(`WOL HTTP retry loop aborted during attempt ${attempt}/${maxHttpRetries}`);
+                    return false;
+                }
                 log.warn(
                     `WOL request to local HTTP proxy attempt ${attempt}/${maxHttpRetries} failed (service cold-booting):`,
                     fetchErr.message || fetchErr
@@ -3937,7 +4335,9 @@ export async function sendWakeOnLan(macAddress) {
                 }
             }
         }
-        log.error('All WOL request attempts to local HTTP proxy failed.');
+        if (!abortSignal.aborted) {
+            log.error('All WOL request attempts to local HTTP proxy failed.');
+        }
         return false;
     }
 
@@ -3971,7 +4371,7 @@ export function hasBackgroundDiscoveryService() {
     }
 
     // 3. Tizen HTTP Proxy / Discovery Service check
-    if (typeof tizen !== 'undefined') {
+    if (platformInfo.isTizen && typeof tizen !== 'undefined') {
         try {
             const bgEnabled = storage.getItem('player:enableBackgroundService') !== 'false';
             return bgEnabled;
@@ -4117,7 +4517,7 @@ export async function discoverServers(onProgress = null, onServerFound = null, o
      * the user still gets discovery — just slower.
      * =========================================================================
      */
-    if (typeof tizen !== 'undefined') {
+    if (platformInfo.isTizen && typeof tizen !== 'undefined') {
         const { PlayerSettings } = await import('../utils/PlayerSettings.js');
         const bgEnabled = PlayerSettings.get('enableBackgroundService') !== false;
 

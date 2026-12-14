@@ -13,8 +13,35 @@ import BlurHashDecoder from './BlurHashDecoder.js';
 import { storage } from './StorageService.js';
 import { escapeHtml } from './Utils.js';
 import { customHeaders } from './CustomHeaders.js';
+import { markPerfOperation } from './PerfMarker.js';
+import { imageCache } from './ImageCache.js';
 
 const log = logger.create('LazyLoader');
+
+/**
+ * Quiet window (ms) required after the last user keypress / scroll before any
+ * deferred LazyLoader work (image src churn, BlurHash decode, marquee layout
+ * measure) may run.
+ *
+ * TV D-pad key repeats land every ~200-250ms while holding a direction. A 280ms
+ * quiet window ensures deferred work does not fire mid-scroll during active
+ * navigation bursts, while avoiding noticeable post-scroll poster popping delays.
+ */
+const USER_ACTIVITY_QUIET_MS = 280;
+
+/**
+ * Deferred post-scroll settle / pending-element flush delay (ms). Both paths
+ * re-arm themselves while the user is still active.
+ */
+const POST_SCROLL_SETTLE_MS = 280;
+
+/**
+ * IntersectionObserver lookahead cushion (top/bottom 1800px, sides 300px).
+ * Extended vertical lookahead reaches below-the-fold home rows (rows 2-5 at
+ * 1080p) right away so images start loading and decoding before the first
+ * scroll instead of decoding mid-flight inside ScrollController._step.
+ */
+const IO_ROOT_MARGIN = '1800px 300px';
 
 class LazyLoader {
     constructor() {
@@ -32,12 +59,31 @@ class LazyLoader {
         this._shimmerObserver = null;
 
         /* ----------------------------------------------------------------
-         * SCROLL ACTIVITY STATE & BLURHASH THROTTLING
-         * Track scroll state exclusively for heavy mathematical operations
-         * such as BlurHash DCT decoding. Network and image fetches proceed
-         * unimpeded through IntersectionObserver rootMargin ahead of time.
+         * SCROLL ACTIVITY STATE, LAZY QUEUE & BLURHASH THROTTLING
+         * Track scroll state for both BlurHash DCT decoding and intersection
+         * image/row loading so D-pad scroll animations stay free of img.src
+         * churn and synchronous style/decode spikes mid-flight.
          * ---------------------------------------------------------------- */
         this._scrollTimeout = null;
+
+        // Monotonic timestamp (ms) of the last user interaction (D-pad keydown
+        // or scroll event). Deferred work stays parked while the user is active.
+        this._lastInteractionAt = 0;
+
+        // performance.now() until which no image starts loading. A page sets it while
+        // the user scrolls faster than images can be shown (LibraryPage fast scroll)
+        // and loads what is on screen itself afterwards; it expires on its own.
+        this.holdLoadsUntil = 0;
+
+        // Track cancellable post-scroll marquee/BlurHash settle work so rapid
+        // consecutive key presses never collide with ScrollController.finish.
+        this._postScrollSettleTimerId = null;
+        this._postScrollSettleRafId = null;
+        this._postScrollSettleRafUsesTimeout = false;
+
+        // Fast flag tracking whether any .marquee-active element exists so
+        // focus:changed skips full-document querySelector probes when idle.
+        this._hasActiveMarquee = false;
 
         // ── Deferred marquee measurement ────────────────────────────────────
         // Holds the focused card element when its text-overflow measurement was
@@ -52,41 +98,107 @@ class LazyLoader {
         this._blurHashProcessing = false;
         this._maxBlurhashPerFrame = 2;
 
+        // ── Scroll-paused intersection queue ────────────────────────────────
+        // Elements crossing the viewport rootMargin while a scroll animation
+        // is active wait here until scroll settles, then drain in bounded rAF
+        // batches (4 elements per frame) for rapid post-scroll appearance.
+        this._pendingElements = [];
+        this._pendingFlushTimerId = null;
+        this._pendingFlushRafId = null;
+        this._maxPendingPerFrame = 4;
+
+        // Coalesced visibility updates for .skeleton-shimmer cards whose view
+        // intersections changed mid-scroll or inside the post-scroll settle window.
+        this._pendingShimmerStates = new Map();
+
+        // Tracks in-flight fetch + img.decode() settlement per image element so
+        // pre-splash initial viewports can await off-screen decodes without expando fields.
+        this._settleTrackers = new WeakMap();
+
         this._init();
     }
 
     _init() {
-        // Capture native scroll events in the capture phase to track all scrollable nodes
+        // Capture native scroll events in the capture phase to track all scrollable nodes.
+        // Marked passive so Chromium's compositor never stalls vertical scrolls waiting
+        // on main-thread preventDefault() inspection.
         window.addEventListener(
             'scroll',
             () => {
+                // Any scroll — native or ScrollController-driven — counts as user
+                // activity, so deferred image/BlurHash work never runs between two
+                // D-pad presses.
+                this._lastInteractionAt = Date.now();
+
+                // Skip per-frame timer churn while ScrollController owns an active
+                // animation; scroll:started cancels pending work and scroll:finished
+                // deterministically schedules the settle pass when motion completes.
+                const sc = typeof window !== 'undefined' ? window.__scrollController : null;
+                if (sc && sc.isAnimating) {
+                    return;
+                }
+
+                // Cancel any pending flush work if native scrolling resumes
+                this._cancelPendingElementsFlush();
+                this._cancelPostScrollSettleWork();
+
                 if (this._scrollTimeout) {
                     clearTimeout(this._scrollTimeout);
                 }
                 // Debounce check: scrolling is considered stopped after 150ms of silence
                 this._scrollTimeout = setTimeout(() => {
                     this._scrollTimeout = null;
-                    // Resume deferred BlurHash decoding once viewport scrolling settles
+                    // Resume deferred work once viewport scrolling settles
                     if (!this._isScrolling()) {
-                        this._processBlurHashQueue();
-                        this._flushPendingMarquee();
+                        this._schedulePostScrollSettleWork(POST_SCROLL_SETTLE_MS, () => {
+                            this._flushPendingMarquee();
+                        });
+                        this._schedulePendingElementsFlush(POST_SCROLL_SETTLE_MS);
                     }
                 }, 150);
+            },
+            { capture: true, passive: true }
+        );
+
+        // D-pad / keyboard activity extends the quiet window. Capture phase so a
+        // handler that stops propagation cannot hide the press from us.
+        window.addEventListener(
+            'keydown',
+            () => {
+                this._lastInteractionAt = Date.now();
             },
             true
         );
 
+        // Cancel any pending post-scroll flush and settle timers immediately when
+        // a new scroll animation begins so rapid D-pad presses never hit stalls.
+        eventBus.on('scroll:started', () => {
+            this._lastInteractionAt = Date.now();
+            if (this._scrollTimeout) {
+                clearTimeout(this._scrollTimeout);
+                this._scrollTimeout = null;
+            }
+            this._cancelPendingElementsFlush();
+            this._cancelPostScrollSettleWork();
+        });
+
         // Listen for ScrollController finishing its transitions
         eventBus.on('scroll:finished', () => {
-            // Tiny buffer allows subsequent animation frames to settle or register
-            setTimeout(() => {
-                if (!this._isScrolling()) {
-                    // Resume deferred BlurHash decoding once scrolling transitions settle
-                    this._processBlurHashQueue();
-                    // Engage any marquee check deferred during the scroll transition
-                    this._flushPendingMarquee();
-                }
-            }, 50);
+            // Treat scroll finish as the start of the quiet cooldown window so
+            // Chromium's post-rAF IntersectionObserver turn immediately following
+            // Frame K queues intersecting targets instead of synchronously loading rows.
+            this._lastInteractionAt = Date.now();
+
+            // Defer BlurHash + marquee reflow past the 800ms quiet window so
+            // post-scroll measurements never fire during ScrollController.finish
+            // or between quick consecutive D-pad steps.
+            this._schedulePostScrollSettleWork(POST_SCROLL_SETTLE_MS, () => {
+                this._flushPendingMarquee();
+            });
+
+            // Schedule queued intersection elements 800ms after scroll settles so
+            // rapid multi-row D-pad taps (~250-500ms spacing) cancel before flushing.
+            this._schedulePendingElementsFlush(POST_SCROLL_SETTLE_MS);
         });
 
         // Legacy TV Focus-Driven Lazy Load
@@ -96,21 +208,33 @@ class LazyLoader {
         eventBus.on('focus:changed', (target) => {
             if (!target || !target.classList) return;
 
+            // Drop any previously deferred marquee target if focus moved onward.
+            if (this._pendingMarqueeTarget && this._pendingMarqueeTarget !== target) {
+                this._pendingMarqueeTarget = null;
+            }
+
             // Reset any previous active marquees
             // ----------------------------------------------------------------
             // MARQUEE CLEANUP: Ensure any previously animating text elements
             // are reset to their default static states. This drops animation
             // loops and releases Compositor layers when they are off focus.
+            // PERFORMANCE: skip DOM probing completely unless a marquee was
+            // actually activated, and probe with a single querySelector first.
             // ----------------------------------------------------------------
-            document.querySelectorAll('.marquee-active').forEach((el) => {
-                el.classList.remove('marquee-active');
-                const span = el.querySelector('span');
-                if (span) {
-                    span.style.removeProperty('transform');
+            if (this._hasActiveMarquee) {
+                if (document.querySelector('.marquee-active')) {
+                    document.querySelectorAll('.marquee-active').forEach((el) => {
+                        el.classList.remove('marquee-active');
+                        const span = el.querySelector('span');
+                        if (span) {
+                            span.style.removeProperty('transform');
+                        }
+                        el.style.removeProperty('--scroll-dist');
+                        el.style.removeProperty('--marquee-duration');
+                    });
                 }
-                el.style.removeProperty('--scroll-dist');
-                el.style.removeProperty('--marquee-duration');
-            });
+                this._hasActiveMarquee = false;
+            }
 
             // If it's a media card
             if (target.classList.contains('media-card')) {
@@ -119,11 +243,19 @@ class LazyLoader {
                     this.forceLoad(img);
                 }
                 // Batch preload ahead to prevent popping.
-                // PERFORMANCE: Defer to the next animation frame so the 20-sibling
+                // PERFORMANCE: Defer to the next animation frame so the sibling
                 // DOM walk doesn't block the critical focus transition paint.
-                // The focus ring appears instantly; images preload before the next frame.
-                const preloadTarget = img || target;
-                requestAnimationFrame(() => this._batchPreloadImages(preloadTarget));
+                // Skip if a scroll animation is running on that frame so sibling
+                // img.src mutations never contend with Frame 1 scroll work.
+                const isVirtualCard = target.dataset && target.dataset.virtualIndex !== undefined;
+                if (!isVirtualCard) {
+                    const preloadTarget = img || target;
+                    requestAnimationFrame(() => {
+                        if (!this._isScrolling()) {
+                            this._batchPreloadImages(preloadTarget);
+                        }
+                    });
+                }
 
                 // ----------------------------------------------------------------
                 // DYNAMIC TEXT MARQUEE SCROLL DETECTOR
@@ -165,35 +297,51 @@ class LazyLoader {
         if ('IntersectionObserver' in window) {
             this.observer = new IntersectionObserver(
                 (entries, observer) => {
+                    let markedIntersect = false;
                     entries.forEach((entry) => {
-                        const target = entry.target;
+                        // Fallback check for legacy Chromium engines (e.g. Chromium 56 on Tizen 4)
+                        if (entry.isIntersecting === undefined) {
+                            entry.isIntersecting =
+                                entry.intersectionRatio > 0 ||
+                                (Boolean(entry.intersectionRect) &&
+                                    (entry.intersectionRect.width > 0 || entry.intersectionRect.height > 0));
+                        }
 
-                        // ====================================================
-                        // IMMEDIATE INTERSECTION LOADING
-                        // ====================================================
-                        // Load immediately as soon as cards touch the rootMargin
-                        // (~0.35 screens ahead, approx 1 row). Pre-fetching images just ahead
-                        // of the viewport ensures adjacent cards are ready without saturating
-                        // the browser's HTTP connection pool with distant off-screen decodes.
-                        // ====================================================
                         if (entry.isIntersecting) {
-                            if (target.hasAttribute('data-lazy-row')) {
+                            const target = entry.target;
+                            if (!target || target.isConnected === false) return;
+
+                            // Defer image/row loading while scrolling or within the active
+                            // interaction cooldown window so post-rAF observer deliveries
+                            // never stall final scroll frames with img.src / class mutations.
+                            if (!this._canRunDeferredWork()) {
+                                this._enqueuePendingElement(target);
+                                return;
+                            }
+
+                            if (!markedIntersect) {
+                                markedIntersect = true;
+                                if (typeof markPerfOperation === 'function') {
+                                    markPerfOperation('LazyLoader.intersect');
+                                }
+                            }
+
+                            this._dequeuePendingElement(target);
+                            if (typeof target.hasAttribute === 'function' && target.hasAttribute('data-lazy-row')) {
                                 this._loadRow(target);
                             } else {
-                                // Load this specific intersecting image directly.
-                                // Do NOT cascade _batchPreloadImages here: directional batch preloading
-                                // is managed exclusively by active focus navigation (focus:changed) to avoid
-                                // exponential duplicate preload storms during rapid scrolling.
                                 this._loadImage(target);
                             }
                         }
                     });
                 },
                 {
-                    // Calibrated lookahead cushion (~0.35 screens / approx 1 row ahead).
-                    // Prevents focus-driven preloads and virtual grid pre-warming from competing
-                    // for limited HTTP connections and CPU decode bandwidth on low-power TVs.
-                    rootMargin: `${Math.ceil(window.innerHeight * 0.35)}px`,
+                    // Wide vertical lookahead keeps the next screens of artwork in
+                    // flight before the user arrives, so the post-scroll settle pass
+                    // has little left to load. Actual loads are still deferred to a
+                    // quiet window (see USER_ACTIVITY_QUIET_MS), so the wider margin
+                    // never puts img.src churn on a keypress frame.
+                    rootMargin: IO_ROOT_MARGIN,
                     threshold: 0.01
                 }
             );
@@ -216,9 +364,24 @@ class LazyLoader {
             // ================================================================
             this._shimmerObserver = new IntersectionObserver(
                 (entries) => {
+                    const canApplyNow = this._canRunDeferredWork();
                     entries.forEach((entry) => {
+                        // Fallback check for legacy Chromium engines (e.g. Chromium 56 on Tizen 4)
+                        const isIntersecting =
+                            typeof entry.isIntersecting === 'boolean'
+                                ? entry.isIntersecting
+                                : entry.intersectionRatio > 0 ||
+                                  (Boolean(entry.intersectionRect) &&
+                                      (entry.intersectionRect.width > 0 || entry.intersectionRect.height > 0));
+
+                        if (!canApplyNow) {
+                            // Defer shimmer layer wakeups/pauses until scrolling and keypress
+                            // cooldown settle so finish frames never re-promote 30 shimmers at once.
+                            this._pendingShimmerStates.set(entry.target, isIntersecting);
+                            return;
+                        }
                         // Use classList directly — no touching other properties
-                        if (entry.isIntersecting) {
+                        if (isIntersecting) {
                             // Back in view: resume shimmer animation
                             entry.target.classList.remove('shimmer-hidden');
                         } else {
@@ -226,6 +389,14 @@ class LazyLoader {
                             entry.target.classList.add('shimmer-hidden');
                         }
                     });
+                    if (
+                        !canApplyNow &&
+                        this._pendingShimmerStates.size > 0 &&
+                        !this._postScrollSettleTimerId &&
+                        !this._isScrolling()
+                    ) {
+                        this._schedulePostScrollSettleWork(POST_SCROLL_SETTLE_MS);
+                    }
                 },
                 {
                     // Strict viewport — only truly visible elements animate.
@@ -251,6 +422,291 @@ class LazyLoader {
             return true;
         }
         return this._scrollTimeout !== null;
+    }
+
+    /**
+     * True while the user is still actively navigating (keypress or scroll
+     * within the last 800ms). Deferred image/BlurHash/marquee work must never
+     * run inside this window — on TV hardware it always lands between two
+     * D-pad key repeats (~250-500ms apart).
+     *
+     * @returns {boolean}
+     * @private
+     */
+    _isUserActive() {
+        return Date.now() - this._lastInteractionAt < USER_ACTIVITY_QUIET_MS;
+    }
+
+    /**
+     * True when deferred work may safely run: no scroll animation in flight and
+     * the 800ms post-interaction quiet window has elapsed.
+     *
+     * @returns {boolean}
+     * @private
+     */
+    _canRunDeferredWork() {
+        return !this._isScrolling() && !this._isUserActive();
+    }
+
+    /**
+     * Queue an intersecting element to load once active scroll motion settles.
+     * Deduplicates linearly (queue depth during a single scroll is tiny).
+     *
+     * @param {HTMLElement} target - Row container or lazy image element
+     * @private
+     */
+    _enqueuePendingElement(target) {
+        if (!target) return;
+
+        // Avoid pushing duplicate entries if the observer fires multiple times mid-scroll
+        for (let i = 0; i < this._pendingElements.length; i++) {
+            if (this._pendingElements[i] === target) {
+                return;
+            }
+        }
+
+        this._pendingElements.push(target);
+    }
+
+    /**
+     * Removes a single target from the pending scroll queue if already present.
+     *
+     * @param {HTMLElement} target - Element to dequeue
+     * @private
+     */
+    _dequeuePendingElement(target) {
+        for (let i = this._pendingElements.length - 1; i >= 0; i--) {
+            if (this._pendingElements[i] === target) {
+                this._pendingElements.splice(i, 1);
+            }
+        }
+    }
+
+    /**
+     * Trigger loading for a single intersecting row or image element and remove
+     * it from any pending queue entry so it cannot load twice.
+     *
+     * @param {HTMLElement} target - Intersecting element
+     * @private
+     */
+    _loadIntersectingTarget(target) {
+        if (!target || target.isConnected === false) return;
+
+        // Drop from the deferred queue if it loaded through an eager path
+        this._dequeuePendingElement(target);
+
+        if (typeof target.hasAttribute === 'function' && target.hasAttribute('data-lazy-row')) {
+            this._loadRow(target);
+        } else {
+            this._loadImage(target);
+        }
+    }
+
+    /**
+     * Cancel any pending post-scroll flush timer and active rAF slice cleanly
+     * when a new scroll transition begins or a page tears down.
+     *
+     * @private
+     */
+    _cancelPendingElementsFlush() {
+        if (this._pendingFlushTimerId) {
+            clearTimeout(this._pendingFlushTimerId);
+            this._pendingFlushTimerId = null;
+        }
+        if (this._pendingFlushRafId) {
+            cancelAnimationFrame(this._pendingFlushRafId);
+            this._pendingFlushRafId = null;
+        }
+    }
+
+    /**
+     * Cancel any pending post-scroll BlurHash/marquee settle timer and its
+     * deferred rAF callback when new scrolling starts or a view tears down.
+     *
+     * @private
+     */
+    _cancelPostScrollSettleWork() {
+        if (this._postScrollSettleTimerId) {
+            clearTimeout(this._postScrollSettleTimerId);
+            this._postScrollSettleTimerId = null;
+        }
+        if (this._postScrollSettleRafId) {
+            // Cancel via matching primitive when falling back to setTimeout.
+            if (this._postScrollSettleRafUsesTimeout) {
+                clearTimeout(this._postScrollSettleRafId);
+            } else if (typeof cancelAnimationFrame === 'function') {
+                cancelAnimationFrame(this._postScrollSettleRafId);
+            }
+            this._postScrollSettleRafId = null;
+            this._postScrollSettleRafUsesTimeout = false;
+        }
+    }
+
+    /**
+     * Schedule deferred marquee overflow measurement on its own animation frame
+     * once scrolling is idle so scrollWidth/clientWidth reads never share a frame
+     * with ScrollController transitions.
+     *
+     * @param {Function|null} [onFlush=null] - Flush callback invoking _flushPendingMarquee
+     * @private
+     */
+    _scheduleMarqueeFlushRaf(onFlush = null) {
+        if (!this._pendingMarqueeTarget) return;
+        if (this._postScrollSettleRafId) return;
+
+        const hasRaf = typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function';
+        this._postScrollSettleRafUsesTimeout = !hasRaf;
+        const scheduleRaf = hasRaf ? window.requestAnimationFrame : (cb) => setTimeout(cb, 16);
+
+        this._postScrollSettleRafId = scheduleRaf(() => {
+            this._postScrollSettleRafId = null;
+            this._postScrollSettleRafUsesTimeout = false;
+            if (!this._canRunDeferredWork()) {
+                // Re-arm until the 800ms quiet window elapses — never force a
+                // layout read (scrollWidth) between two D-pad presses.
+                this._schedulePostScrollSettleWork(POST_SCROLL_SETTLE_MS, onFlush);
+                return;
+            }
+            if (typeof onFlush === 'function') {
+                onFlush();
+            } else {
+                this._flushPendingMarquee();
+            }
+        });
+    }
+
+    /**
+     * Schedule deferred BlurHash decoding and marquee layout checks after a
+     * cancellable 800ms quiet window so rapid D-pad taps never pay
+     * layout/decode costs between presses.
+     *
+     * @param {number} [delayMs=800] - Quiet window after scroll:finished
+     * @param {Function|null} [onMarqueeFlush=null] - Flush callback for deferred marquee
+     * @private
+     */
+    _schedulePostScrollSettleWork(delayMs = POST_SCROLL_SETTLE_MS, onMarqueeFlush = null) {
+        this._cancelPostScrollSettleWork();
+
+        this._postScrollSettleTimerId = setTimeout(() => {
+            this._postScrollSettleTimerId = null;
+            if (!this._canRunDeferredWork()) {
+                // The user is still navigating — push the whole settle pass out
+                // by another quiet window instead of running it in the keypress gap.
+                this._schedulePostScrollSettleWork(POST_SCROLL_SETTLE_MS, onMarqueeFlush);
+                return;
+            }
+            this._flushPendingShimmerStates();
+            this._processBlurHashQueue();
+            this._scheduleMarqueeFlushRaf(onMarqueeFlush);
+        }, delayMs);
+    }
+
+    /**
+     * Apply coalesced `.shimmer-hidden` visibility updates queued while scrolling
+     * or navigating so compositor layer wakeups happen cleanly during quiet time.
+     *
+     * @private
+     */
+    _flushPendingShimmerStates() {
+        if (!this._pendingShimmerStates || this._pendingShimmerStates.size === 0) return;
+        this._pendingShimmerStates.forEach((isIntersecting, target) => {
+            if (!target || target.isConnected === false || !target.classList) return;
+            if (isIntersecting) {
+                target.classList.remove('shimmer-hidden');
+            } else {
+                target.classList.add('shimmer-hidden');
+            }
+        });
+        this._pendingShimmerStates.clear();
+    }
+
+    /**
+     * Debounce and schedule flushing of elements queued during scroll.
+     *
+     * @param {number} [delayMs=800] - Settle delay after scroll:finished
+     * @private
+     */
+    _schedulePendingElementsFlush(delayMs = POST_SCROLL_SETTLE_MS) {
+        if (this._pendingFlushTimerId) {
+            clearTimeout(this._pendingFlushTimerId);
+            this._pendingFlushTimerId = null;
+        }
+
+        if (this._pendingElements.length === 0) return;
+
+        this._pendingFlushTimerId = setTimeout(() => {
+            this._pendingFlushTimerId = null;
+            if (!this._canRunDeferredWork()) {
+                // Re-arm while the user keeps pressing. Never flush img.src work
+                // inside the 250-500ms gap between key repeats.
+                this._schedulePendingElementsFlush(POST_SCROLL_SETTLE_MS);
+                return;
+            }
+            this._flushPendingElements();
+        }, delayMs);
+    }
+
+    /**
+     * Drain elements queued while scrolling in small requestAnimationFrame slices
+     * so resuming post-scroll image loads stays inside the 16ms frame budget.
+     *
+     * @private
+     */
+    _flushPendingElements() {
+        if (this._pendingElements.length === 0) return;
+        if (!this._canRunDeferredWork()) {
+            // Still inside the user's active window — retry after quiet.
+            this._schedulePendingElementsFlush(POST_SCROLL_SETTLE_MS);
+            return;
+        }
+        if (this._pendingFlushRafId) return;
+
+        const scheduleRaf =
+            typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+                ? window.requestAnimationFrame
+                : (cb) => setTimeout(cb, 16);
+
+        const drainSlice = () => {
+            this._pendingFlushRafId = null;
+
+            // Pause immediately if the user started another scroll / keypress mid-flush
+            if (!this._canRunDeferredWork() || this._pendingElements.length === 0) {
+                if (this._pendingElements.length > 0) {
+                    this._schedulePendingElementsFlush(POST_SCROLL_SETTLE_MS);
+                }
+                return;
+            }
+
+            if (typeof markPerfOperation === 'function') markPerfOperation('LazyLoader.flushPending');
+            let processedCount = 0;
+            while (this._pendingElements.length > 0 && processedCount < this._maxPendingPerFrame) {
+                const target = this._pendingElements.shift();
+                if (!target || target.isConnected === false) {
+                    continue;
+                }
+
+                const isLazyRow = typeof target.hasAttribute === 'function' && target.hasAttribute('data-lazy-row');
+                this._loadIntersectingTarget(target);
+                processedCount++;
+
+                // A single lazy row fans out to multiple card images, so yield after
+                // loading one row to avoid bundling multiple rows in the same frame.
+                if (isLazyRow) {
+                    break;
+                }
+            }
+
+            // Continue draining remaining targets on subsequent animation frames
+            if (this._pendingElements.length > 0) {
+                if (this._canRunDeferredWork()) {
+                    this._pendingFlushRafId = scheduleRaf(drainSlice);
+                } else {
+                    this._schedulePendingElementsFlush(POST_SCROLL_SETTLE_MS);
+                }
+            }
+        };
+
+        this._pendingFlushRafId = scheduleRaf(drainSlice);
     }
 
     /**
@@ -287,6 +743,7 @@ class LazyLoader {
                 el.style.setProperty('--scroll-dist', `-${totalScroll}px`);
                 el.style.setProperty('--marquee-duration', `${duration}s`);
                 el.classList.add('marquee-active');
+                this._hasActiveMarquee = true;
             }
         });
     }
@@ -308,6 +765,116 @@ class LazyLoader {
     }
 
     /**
+     * Commits loaded card classes and transitions out BlurHash overlays once the
+     * image bitmap has finished decoding off-thread.
+     *
+     * @param {HTMLImageElement} img
+     * @private
+     */
+    _finalizeLoadedImage(img) {
+        if (!img || img.classList.contains('loaded')) return;
+
+        img.classList.add('loaded');
+        img.removeAttribute('data-lazy-loading');
+
+        const parent = img.parentElement;
+        if (!parent) return;
+
+        parent.classList.remove('skeleton-shimmer');
+        if (this._shimmerObserver) {
+            this._shimmerObserver.unobserve(parent);
+        }
+
+        if (parent.classList.contains('card-image')) {
+            const canvas = parent.querySelector('.blurhash-canvas');
+            if (canvas) {
+                canvas.classList.add('fade-out');
+                setTimeout(() => canvas.remove(), 160);
+            }
+        }
+    }
+
+    /**
+     * Attaches unified onload/onerror lifecycle handlers and resolves the
+     * settlement tracker once `img.decode()` completes off-thread. Calling
+     * `img.decode()` forces Chromium to decode below-the-fold home cards into
+     * GPU texture memory immediately rather than deferring until first scroll.
+     *
+     * @param {HTMLImageElement} img
+     * @private
+     */
+    _bindImageHandlers(img) {
+        let tracker = this._settleTrackers.get(img);
+        if (!tracker || tracker.settled) {
+            let resolveFn;
+            const promise = new Promise((resolve) => {
+                resolveFn = resolve;
+            });
+            tracker = { promise, resolve: resolveFn, settled: false };
+            this._settleTrackers.set(img, tracker);
+        }
+
+        const markSettled = () => {
+            if (!tracker.settled) {
+                tracker.settled = true;
+                tracker.resolve();
+            }
+        };
+
+        const completeLoad = () => {
+            this._finalizeLoadedImage(img);
+            markSettled();
+        };
+
+        img.onload = () => {
+            // Ignore load events fired by the initial transparent 1x1 GIF placeholder
+            if (img.src && img.src.startsWith('data:image/gif')) return;
+
+            // Force off-thread bitmap decoding before revealing or settling so
+            // off-screen home rows do not stall ScrollController._step on first visit.
+            if (typeof img.decode === 'function') {
+                Promise.resolve(img.decode()).then(completeLoad, completeLoad);
+            } else {
+                completeLoad();
+            }
+        };
+
+        img.onerror = () => {
+            // Ignore error events fired while transitioning from placeholder
+            if (img.src && img.src.startsWith('data:image/gif')) return;
+
+            // When native request interception encounters a glitch, seamlessly retry
+            // via the authenticated JavaScript fetch + Blob URL fallback pipeline.
+            const targetSrc = img.dataset.src;
+            if (!img.dataset.nativeFallbackTried && customHeaders?.hasCustomHeaders?.() && targetSrc) {
+                img.dataset.nativeFallbackTried = 'true';
+                customHeaders
+                    .resolveImageUrl(targetSrc, null, { bypassNative: true })
+                    .then((blobUrl) => {
+                        if (blobUrl && blobUrl !== targetSrc && img.isConnected) {
+                            img.removeAttribute('crossorigin');
+                            img.src = blobUrl;
+                            return;
+                        }
+                        img.removeAttribute('data-lazy-loading');
+                        this._handleImageError(img);
+                        markSettled();
+                    })
+                    .catch(() => {
+                        img.removeAttribute('data-lazy-loading');
+                        this._handleImageError(img);
+                        markSettled();
+                    });
+                return;
+            }
+
+            img.removeAttribute('data-lazy-loading');
+            this._handleImageError(img);
+            markSettled();
+        };
+    }
+
+    /**
      * Helper to load all images in a row container
      * @param {HTMLElement} row
      * @private
@@ -320,73 +887,46 @@ class LazyLoader {
             if (img.classList.contains('loaded')) return;
             if (img.hasAttribute('data-lazy-loading')) return;
 
-            // Mark as lazy loading immediately to prevent duplicate triggers
-            img.setAttribute('data-lazy-loading', '');
-
-            // Decode and draw BlurHash canvas if present
-            this._decodeAndDrawBlurhash(img);
-
-            img.onload = () => {
-                // Ignore load events fired by the initial transparent 1x1 GIF placeholder
-                if (img.src && img.src.startsWith('data:image/gif')) return;
-
-                img.classList.add('loaded');
-                img.removeAttribute('data-lazy-loading');
-
-                const parent = img.parentElement;
-                if (parent) {
-                    parent.classList.remove('skeleton-shimmer');
-
-                    if (this._shimmerObserver) {
-                        this._shimmerObserver.unobserve(parent);
-                    }
-
-                    if (parent.classList.contains('card-image')) {
-                        const canvas = parent.querySelector('.blurhash-canvas');
-                        if (canvas) {
-                            canvas.classList.add('fade-out');
-                            setTimeout(() => canvas.remove(), 160);
-                        }
-                    }
-                }
-            };
-            img.onerror = () => {
-                // Ignore error events fired while transitioning from placeholder
-                if (img.src && img.src.startsWith('data:image/gif')) return;
-
-                // When native request interception is active but encounters a network glitch,
-                // seamlessly fallback to the authenticated JavaScript fetch and Blob URL pipeline.
-                const targetSrc = img.dataset.src;
-                if (!img.dataset.nativeFallbackTried && customHeaders?.hasCustomHeaders?.() && targetSrc) {
-                    img.dataset.nativeFallbackTried = 'true';
-                    customHeaders
-                        .resolveImageUrl(targetSrc, null, { bypassNative: true })
-                        .then((blobUrl) => {
-                            if (blobUrl && blobUrl !== targetSrc && img.isConnected) {
-                                img.removeAttribute('crossorigin');
-                                img.src = blobUrl;
-                                return;
-                            }
-                            img.removeAttribute('data-lazy-loading');
-                            this._handleImageError(img);
-                        })
-                        .catch(() => {
-                            img.removeAttribute('data-lazy-loading');
-                            this._handleImageError(img);
-                        });
-                    return;
-                }
-
-                img.removeAttribute('data-lazy-loading');
-                this._handleImageError(img);
-            };
-
-            // Assign image source (handles crossOrigin and custom headers resolution)
-            this._assignImageSource(img, img.dataset.src);
+            this._startImageLoad(img);
         });
 
         if (this.observer) {
             this.observer.unobserve(row);
+        }
+    }
+
+    /**
+     * Begins loading a single image before scheduling its BlurHash placeholder
+     * so cached images never burn main-thread DCT cycles when the real bitmap
+     * is already available.
+     *
+     * @param {HTMLImageElement} img - Image element to load
+     * @private
+     */
+    _startImageLoad(img) {
+        // Mark as lazy loading immediately to prevent duplicate triggers
+        img.setAttribute('data-lazy-loading', '');
+
+        // Bind shared decode-awaiting handlers and start fetch BEFORE BlurHash
+        this._bindImageHandlers(img);
+        this._assignImageSource(img, img.dataset.src);
+
+        // Defer BlurHash decoding by one frame so memory/HTTP cache hits skip DCT work.
+        // Skip scheduling an extra rAF entirely when the card has no BlurHash canvas.
+        const canvas =
+            img.parentElement && typeof img.parentElement.querySelector === 'function'
+                ? img.parentElement.querySelector('.blurhash-canvas')
+                : null;
+        if (canvas && !canvas.classList.contains('blurhash-decoded')) {
+            if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(() => {
+                    if (img.isConnected !== false) {
+                        this._decodeAndDrawBlurhash(img);
+                    }
+                });
+            } else {
+                this._decodeAndDrawBlurhash(img);
+            }
         }
     }
 
@@ -401,6 +941,16 @@ class LazyLoader {
      * @private
      */
     _assignImageSource(img, targetSrc) {
+        // Track cache hit/miss access telemetry
+        if (targetSrc && imageCache && typeof imageCache.recordAccess === 'function') {
+            imageCache.recordAccess(targetSrc);
+        }
+
+        // Hint off-thread image decode before assigning src so compositor frames stay smooth
+        if (img && 'decoding' in img) {
+            img.decoding = 'async';
+        }
+
         // Fast path: if no custom headers configured, assign src directly with standard anonymous crossOrigin
         if (!customHeaders?.hasCustomHeaders?.()) {
             img.crossOrigin = 'anonymous';
@@ -453,73 +1003,15 @@ class LazyLoader {
     }
 
     _loadImage(img) {
+        if (this.holdLoadsUntil && performance.now() < this.holdLoadsUntil) return;
         if (!img || !img.dataset.src || img.classList.contains('loaded')) return;
         // Prevent re-entering while a load is in-flight.
         // The IntersectionObserver may fire before onload completes on
         // eagerly loaded images; setting src again can abort the fetch
         // on older Chromium (Tizen 3/4), causing the image to never load.
         if (img.hasAttribute('data-lazy-loading')) return;
-        img.setAttribute('data-lazy-loading', '');
 
-        this._decodeAndDrawBlurhash(img);
-
-        img.onload = () => {
-            // Ignore load events fired by the initial transparent 1x1 GIF placeholder
-            if (img.src && img.src.startsWith('data:image/gif')) return;
-
-            img.classList.add('loaded');
-            img.removeAttribute('data-lazy-loading');
-
-            const parent = img.parentElement;
-            if (parent) {
-                parent.classList.remove('skeleton-shimmer');
-
-                if (this._shimmerObserver) {
-                    this._shimmerObserver.unobserve(parent);
-                }
-
-                if (parent.classList.contains('card-image')) {
-                    const canvas = parent.querySelector('.blurhash-canvas');
-                    if (canvas) {
-                        canvas.classList.add('fade-out');
-                        setTimeout(() => canvas.remove(), 160);
-                    }
-                }
-            }
-        };
-        img.onerror = () => {
-            // Ignore error events fired while transitioning from placeholder
-            if (img.src && img.src.startsWith('data:image/gif')) return;
-
-            // When native request interception is active but encounters a network glitch,
-            // seamlessly fallback to the authenticated JavaScript fetch and Blob URL pipeline.
-            const targetSrc = img.dataset.src;
-            if (!img.dataset.nativeFallbackTried && customHeaders?.hasCustomHeaders?.() && targetSrc) {
-                img.dataset.nativeFallbackTried = 'true';
-                customHeaders
-                    .resolveImageUrl(targetSrc, null, { bypassNative: true })
-                    .then((blobUrl) => {
-                        if (blobUrl && blobUrl !== targetSrc && img.isConnected) {
-                            img.removeAttribute('crossorigin');
-                            img.src = blobUrl;
-                            return;
-                        }
-                        img.removeAttribute('data-lazy-loading');
-                        this._handleImageError(img);
-                    })
-                    .catch(() => {
-                        img.removeAttribute('data-lazy-loading');
-                        this._handleImageError(img);
-                    });
-                return;
-            }
-
-            img.removeAttribute('data-lazy-loading');
-            this._handleImageError(img);
-        };
-
-        // Assign image source (handles crossOrigin and custom headers resolution)
-        this._assignImageSource(img, img.dataset.src);
+        this._startImageLoad(img);
 
         if (this.observer) {
             this.observer.unobserve(img);
@@ -536,8 +1028,15 @@ class LazyLoader {
      * @private
      */
     _decodeAndDrawBlurhash(img) {
-        // Fast exit: if image is already cached or completed loading, skip BlurHash entirely
-        if (img.classList.contains('loaded') || (img.complete && img.naturalWidth > 0)) {
+        // Ignore the initial 1x1 transparent GIF placeholder when checking img.complete
+        const isPlaceholder = Boolean(img.src && img.src.startsWith('data:image/gif'));
+
+        // Fast exit: if image is already cached, errored, or completed loading a real bitmap
+        if (
+            img.classList.contains('loaded') ||
+            (img.style && img.style.display === 'none') ||
+            (!isPlaceholder && img.complete && img.naturalWidth > 0)
+        ) {
             return;
         }
 
@@ -568,18 +1067,22 @@ class LazyLoader {
         if (this._blurHashProcessing) return;
         if (this._blurHashQueue.length === 0) return;
 
-        // Defer BlurHash DCT computations while viewport scroll animations are active.
-        // This ensures full CPU budget is dedicated to 60fps compositor transitions.
-        if (this._isScrolling()) {
+        // Defer BlurHash DCT computations while viewport scroll animations are
+        // active AND during the 800ms post-keypress quiet window. The old path
+        // ran them 220ms after scroll:finished, which is exactly the gap between
+        // two D-pad key repeats on Tizen.
+        if (!this._canRunDeferredWork()) {
+            this._schedulePostScrollSettleWork(POST_SCROLL_SETTLE_MS);
             return;
         }
 
         this._blurHashProcessing = true;
 
         const processBatch = () => {
-            // Re-check scrolling state before each animation frame batch
-            if (this._isScrolling()) {
+            // Re-check scrolling/idle state before each animation frame batch
+            if (!this._canRunDeferredWork()) {
                 this._blurHashProcessing = false;
+                this._schedulePostScrollSettleWork(POST_SCROLL_SETTLE_MS);
                 return;
             }
 
@@ -731,6 +1234,7 @@ class LazyLoader {
         // ----------------------------------------------------------------
         const grid = currentCard.closest('#library-grid');
         const columns = parseInt(grid?.dataset.gridColumns, 10) || 7;
+        const parentRow = currentCard.closest('.virtual-grid-row');
 
         // Phase 1: current row forward + 1 backward (immediate)
         let nextCard = currentCard.nextElementSibling;
@@ -760,6 +1264,15 @@ class LazyLoader {
             }
         };
 
+        // Helper to load all unloaded images inside a .virtual-grid-row wrapper
+        const loadVirtualRow = (rowEl) => {
+            if (!rowEl || rowEl.dataset.skeleton === 'true') return;
+            const imgs = rowEl.querySelectorAll('img[data-src]');
+            for (let i = 0; i < imgs.length; i++) {
+                this._loadImage(imgs[i]);
+            }
+        };
+
         // Cancel any pending deferred preload from a previous focus change
         // so stale rAFs don't pile up (e.g. rapid D-pad holding).
         if (this._deferredPreloadFrameId) {
@@ -767,21 +1280,43 @@ class LazyLoader {
             this._deferredPreloadFrameId = null;
         }
 
+        // Resolve adjacent virtual rows when cards are wrapped in .virtual-grid-row
+        const prevVirtualRow =
+            parentRow &&
+            parentRow.previousElementSibling &&
+            parentRow.previousElementSibling.classList.contains('virtual-grid-row')
+                ? parentRow.previousElementSibling
+                : null;
+        const nextVirtualRow =
+            parentRow &&
+            parentRow.nextElementSibling &&
+            parentRow.nextElementSibling.classList.contains('virtual-grid-row')
+                ? parentRow.nextElementSibling
+                : null;
+
         // Schedule deferred phases (chained: Phase 2 -> Phase 3)
         const schedulePhase3 = () => {
-            if (nextCard) {
+            if (nextVirtualRow || nextCard) {
                 this._deferredPreloadFrameId = requestAnimationFrame(() => {
                     this._deferredPreloadFrameId = null;
-                    loadSiblings(nextCard, columns, false);
+                    if (nextVirtualRow) {
+                        loadVirtualRow(nextVirtualRow);
+                    } else {
+                        loadSiblings(nextCard, columns, false);
+                    }
                 });
             }
         };
 
-        if (prevCard) {
+        if (prevVirtualRow || prevCard) {
             // Phase 2: complete the previous row
             this._deferredPreloadFrameId = requestAnimationFrame(() => {
                 this._deferredPreloadFrameId = null;
-                loadSiblings(prevCard.previousElementSibling, columns - 1, true);
+                if (prevVirtualRow) {
+                    loadVirtualRow(prevVirtualRow);
+                } else if (prevCard) {
+                    loadSiblings(prevCard.previousElementSibling, columns - 1, true);
+                }
                 // Chain: Phase 3 runs after Phase 2
                 schedulePhase3();
             });
@@ -873,12 +1408,61 @@ class LazyLoader {
             this._deferredPreloadFrameId = null;
         }
 
-        // Unobserve all images tracked by the main observer
-        if (this.observer) {
+        // Drop pending marquee measurements targeting DOM inside the torn-down view.
+        if (
+            this._pendingMarqueeTarget &&
+            (this._pendingMarqueeTarget === container ||
+                (typeof container.contains === 'function' && container.contains(this._pendingMarqueeTarget)))
+        ) {
+            this._pendingMarqueeTarget = null;
+            this._cancelPostScrollSettleWork();
+        }
+
+        // Prune queued elements belonging to the destroyed container so stale DOM
+        // references are not retained or loaded after page navigation.
+        if (this._pendingElements.length > 0) {
+            this._pendingElements = this._pendingElements.filter(
+                (el) => el && el !== container && (typeof container.contains !== 'function' || !container.contains(el))
+            );
+            if (this._pendingElements.length === 0) {
+                if (this._pendingFlushTimerId) {
+                    clearTimeout(this._pendingFlushTimerId);
+                    this._pendingFlushTimerId = null;
+                }
+                if (this._pendingFlushRafId) {
+                    cancelAnimationFrame(this._pendingFlushRafId);
+                    this._pendingFlushRafId = null;
+                }
+            }
+        }
+
+        // Prune queued shimmer visibility entries targeting torn-down containers
+        if (this._pendingShimmerStates && this._pendingShimmerStates.size > 0) {
+            this._pendingShimmerStates.forEach((_, el) => {
+                if (!el || el === container || (typeof container.contains === 'function' && container.contains(el))) {
+                    this._pendingShimmerStates.delete(el);
+                }
+            });
+        }
+
+        // Resolve any in-flight decode/load settlement promises so navigation away
+        // from a page unblocks waitForContainerDecode immediately.
+        if (typeof container.querySelectorAll === 'function') {
             const images = container.querySelectorAll('img.lazy, img[data-src]');
-            images.forEach((img) => this.observer.unobserve(img));
-            const rows = container.querySelectorAll('[data-lazy-row]');
-            rows.forEach((row) => this.observer.unobserve(row));
+            images.forEach((img) => {
+                const tracker = this._settleTrackers.get(img);
+                if (tracker && !tracker.settled) {
+                    tracker.settled = true;
+                    tracker.resolve();
+                }
+                if (this.observer) {
+                    this.observer.unobserve(img);
+                }
+            });
+            if (this.observer) {
+                const rows = container.querySelectorAll('[data-lazy-row]');
+                rows.forEach((row) => this.observer.unobserve(row));
+            }
         }
 
         // Unobserve shimmers tracked by the shimmer observer
@@ -886,6 +1470,77 @@ class LazyLoader {
             const shimmers = container.querySelectorAll('.card-image.skeleton-shimmer');
             shimmers.forEach((el) => this._shimmerObserver.unobserve(el));
         }
+    }
+
+    /**
+     * Resolves once all currently initiated images inside a container finish
+     * loading + `img.decode()` off-thread, or when `timeoutMs` expires.
+     * Used during page boot to let initial below-the-fold rows finish GPU
+     * texture upload behind the splash screen without risking startup stalls.
+     *
+     * @param {HTMLElement} container
+     * @param {number} [timeoutMs=650]
+     * @returns {Promise<void>}
+     */
+    waitForContainerDecode(container, timeoutMs = 650) {
+        if (!container || typeof container.querySelectorAll !== 'function') {
+            return Promise.resolve();
+        }
+
+        const images = container.querySelectorAll('img[data-src]');
+        const pending = [];
+        images.forEach((img) => {
+            if (img.classList.contains('loaded')) return;
+            const tracker = this._settleTrackers.get(img);
+            if (tracker && !tracker.settled) {
+                pending.push(tracker.promise);
+            }
+        });
+
+        if (pending.length === 0) {
+            return Promise.resolve();
+        }
+
+        const budget = Math.max(0, Number(timeoutMs) || 0);
+        if (budget === 0) {
+            return Promise.resolve();
+        }
+
+        return new Promise((resolve) => {
+            let settled = false;
+            let timerId = null;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                if (timerId !== null) {
+                    clearTimeout(timerId);
+                    timerId = null;
+                }
+                resolve();
+            };
+
+            // Cap splash hold strictly so slow servers never delay interactive reveal
+            timerId = setTimeout(finish, budget);
+            Promise.all(pending).then(finish, finish);
+        });
+    }
+
+    /**
+     * Reports the total count of pending image loads (in-flight decode/network + queued).
+     * Used by telemetry collectors to monitor pending image pipeline depth.
+     *
+     * @returns {number} Active plus deferred image count
+     * @public
+     */
+    getPendingCount() {
+        let inFlight = 0;
+        if (this._settleTrackers && typeof this._settleTrackers.forEach === 'function') {
+            this._settleTrackers.forEach((tracker) => {
+                if (tracker && !tracker.settled) inFlight++;
+            });
+        }
+        const queued = this._pendingElements ? this._pendingElements.length : 0;
+        return queued + inFlight;
     }
 
     /**

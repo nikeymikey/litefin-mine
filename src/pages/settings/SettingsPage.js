@@ -21,6 +21,7 @@ import { PlayerSettings } from '../../utils/PlayerSettings.js';
 import FontLoader from '../../utils/FontLoader.js';
 import { getFallbackFontId, getFallbackFontName } from '../../utils/FallbackFonts.js';
 import { storage } from '../../utils/StorageService.js';
+import { markPerfOperation } from '../../utils/PerfMarker.js';
 import { logger } from '../../utils/Logger.js';
 import { i18n } from '../../utils/i18n.js';
 import { availableLanguages } from '../../locales/languages.js';
@@ -42,7 +43,9 @@ import { SidebarTab } from './tabs/SidebarTab.js';
 import { SubtitlesTab } from './tabs/SubtitlesTab.js';
 import { PlayerTab } from './tabs/PlayerTab.js';
 import { LayoutTab } from './tabs/LayoutTab.js';
-import { AppearanceTab } from './tabs/AppearanceTab.js';
+import { OsdTab } from './tabs/OsdTab.js';
+import { DetailsTab } from './tabs/DetailsTab.js';
+import { DisplayTab } from './tabs/DisplayTab.js';
 import { getCustomCollectionsLabel } from './modals/CustomCollectionsModal.js';
 import { AudioFallbackModal } from './modals/AudioFallbackModal.js';
 import { ThemeColorModal, getThemeColors } from './modals/ThemeColorModal.js';
@@ -59,6 +62,7 @@ import {
 } from './helpers/SettingsFontOptions.js';
 import { languageManager } from '../../utils/LanguageManager.js';
 import { SettingsResetController } from './controllers/SettingsResetController.js';
+import { idleGate } from '../../utils/IdleGate.js';
 
 const log = logger.create('SettingsPage');
 
@@ -75,7 +79,7 @@ class SettingsPage extends Page {
     constructor() {
         super();
         this.title = i18n.t('Settings');
-        this.activeTab = 'appearance'; // Default tab
+        this.activeTab = 'display'; // Default tab
 
         // UI Languages (for app interface)
         this.uiLanguages = availableLanguages;
@@ -93,6 +97,18 @@ class SettingsPage extends Page {
         this._onResize = null;
         this._fallbackFonts = [];
 
+        // Fingerprint of the registered focus layout (portrait/landscape).
+        // Used to make _setupFocus() idempotent: the sidebar/content containers
+        // survive tab re-renders, so re-registering them only duplicates work
+        // and grows the tracked-section list.
+        this._focusLayoutSignature = null;
+
+        // Track lifecycle and background font-fetch task handles for clean teardown
+        this._destroyed = false;
+        this._fallbackFontsTask = null;
+        this._fallbackFontsTimer = null;
+        this._loaderStyleUnsub = null;
+
         // Encapsulated tab controllers (Phase 1 modularization)
         this.aboutTab = typeof AboutTab !== 'undefined' ? new AboutTab(this) : null;
         this.librariesTab = typeof LibrariesTab !== 'undefined' ? new LibrariesTab(this) : null;
@@ -107,7 +123,9 @@ class SettingsPage extends Page {
         this.subtitlesTab = typeof SubtitlesTab !== 'undefined' ? new SubtitlesTab(this) : null;
         this.playerTab = typeof PlayerTab !== 'undefined' ? new PlayerTab(this) : null;
         this.layoutTab = typeof LayoutTab !== 'undefined' ? new LayoutTab(this) : null;
-        this.appearanceTab = typeof AppearanceTab !== 'undefined' ? new AppearanceTab(this) : null;
+        this.osdTab = typeof OsdTab !== 'undefined' ? new OsdTab(this) : null;
+        this.detailsTab = typeof DetailsTab !== 'undefined' ? new DetailsTab(this) : null;
+        this.displayTab = typeof DisplayTab !== 'undefined' ? new DisplayTab(this) : null;
         this.themeColorModal = typeof ThemeColorModal !== 'undefined' ? new ThemeColorModal(this) : null;
         this.loaderStyleModal = typeof LoaderStyleModal !== 'undefined' ? new LoaderStyleModal(this) : null;
         this.favoriteLanguagesModal =
@@ -121,16 +139,20 @@ class SettingsPage extends Page {
     }
 
     async onInit() {
-        // Populate the font buttons independently of the culture request.
-        this._loadFallbackFontOptions();
+        if (typeof markPerfOperation === 'function') markPerfOperation('SettingsPage.onInit');
+        // Schedule server fallback font discovery outside the initial mount frame.
+        // Running it inline fires XHR + DOM option updates during route paint;
+        // font pickers also refresh on-demand via resolveAsyncDropdownOptions on click.
+        this._scheduleFallbackFontOptionsLoad();
 
         // Query or load cached cultures via helper
         if (typeof loadCultureOptions !== 'undefined') {
             const cultures = await loadCultureOptions();
             this.prefLanguages = cultures;
-            if (this.activeTab === 'player' || this.activeTab === 'subtitles') {
-                this._switchTab(this.activeTab, true);
-            }
+            // Update the already-rendered language dropdown options in place.
+            // A full tab re-render here rebuilds the whole settings DOM and
+            // re-registers focus sections, causing a 100ms+ freeze mid-route.
+            this._refreshCultureOptions();
         } else if (!cachedCultures) {
             try {
                 const cultures = await api.getCultures();
@@ -142,9 +164,7 @@ class SettingsPage extends Page {
                         label: i18n.ensureBiDi(c.DisplayName)
                     }));
                     this.prefLanguages = cachedCultures;
-                    if (this.activeTab === 'player' || this.activeTab === 'subtitles') {
-                        this._switchTab(this.activeTab, true);
-                    }
+                    this._refreshCultureOptions();
                 }
             } catch (err) {
                 log.error('Failed to fetch cultures:', err);
@@ -152,6 +172,49 @@ class SettingsPage extends Page {
         }
 
         this.markReady();
+    }
+
+    /**
+     * Defers background fallback font discovery until post-navigation idle time.
+     * Prevents font API fetch and `.select-btn` JSON updates from executing
+     * inside the synchronous `/settings` mount frame.
+     * @private
+     */
+    _scheduleFallbackFontOptionsLoad() {
+        // Ensure no duplicate idle task or timer stays armed from an earlier init pass
+        this._clearFallbackFontSchedule();
+
+        // Guard async execution against torn-down page instances
+        const runLoad = () => {
+            this._fallbackFontsTask = null;
+            this._fallbackFontsTimer = null;
+            if (this._destroyed) return;
+            this._loadFallbackFontOptions();
+        };
+
+        // Route through IdleGate in browser runtime so input/animation stays uncontested
+        if (typeof idleGate !== 'undefined' && typeof idleGate.runWhenIdle === 'function') {
+            this._fallbackFontsTask = idleGate.runWhenIdle(runLoad, 500, 150);
+            return;
+        }
+
+        // Macrotask fallback when imports are stripped (e.g., isolated VM unit tests)
+        this._fallbackFontsTimer = setTimeout(runLoad, 150);
+    }
+
+    /**
+     * Cancels any queued background fallback font task or timer.
+     * @private
+     */
+    _clearFallbackFontSchedule() {
+        if (this._fallbackFontsTask && typeof idleGate !== 'undefined' && typeof idleGate.cancel === 'function') {
+            idleGate.cancel(this._fallbackFontsTask);
+            this._fallbackFontsTask = null;
+        }
+        if (this._fallbackFontsTimer !== null) {
+            clearTimeout(this._fallbackFontsTimer);
+            this._fallbackFontsTimer = null;
+        }
     }
 
     /**
@@ -194,10 +257,10 @@ class SettingsPage extends Page {
         // Base category catalogue spanning core visual and playback subsystems
         const tabs = [
             {
-                id: 'appearance',
+                id: 'display',
                 label: i18n.t('Display'),
-                desc: i18n.t('SettingsDescAppearance') || 'Themes, accent colors, background styles, and visuals',
-                icon: settingsIcons.appearance
+                desc: i18n.t('SettingsDescDisplay') || 'Themes, accent colors, background styles, and visuals',
+                icon: settingsIcons.display
             },
             {
                 id: 'layout',
@@ -212,10 +275,22 @@ class SettingsPage extends Page {
                 icon: settingsIcons.home
             },
             {
+                id: 'details',
+                label: i18n.t('DetailsPage') || 'Details Page',
+                desc: i18n.t('SettingsDescDetails') || 'Details page layouts, content, and section visibility',
+                icon: settingsIcons.details
+            },
+            {
                 id: 'sidebar',
                 label: i18n.t('Sidebar') || 'Sidebar',
                 desc: i18n.t('SettingsDescSidebar') || 'Sidebar display modes, collapsed behavior, and shortcuts',
                 icon: settingsIcons.sidebar
+            },
+            {
+                id: 'osd',
+                label: i18n.t('PlayerOsd') || 'Player OSD',
+                desc: i18n.t('SettingsDescOsd') || 'Player overlay layout, buttons, and styling',
+                icon: settingsIcons.osd
             },
             {
                 id: 'player',
@@ -299,6 +374,7 @@ class SettingsPage extends Page {
     }
 
     render() {
+        if (typeof markPerfOperation === 'function') markPerfOperation('SettingsPage.render');
         const tabs = this._getTabs();
 
         return `
@@ -388,8 +464,10 @@ class SettingsPage extends Page {
     _renderActiveTabContent() {
         // Map tab IDs directly to instantiated controller instances
         const tabControllers = {
-            appearance: this.appearanceTab,
+            appearance: this.displayTab,
             layout: this.layoutTab,
+            osd: this.osdTab,
+            details: this.detailsTab,
             home: this.homeTab,
             sidebar: this.sidebarTab,
             player: this.playerTab,
@@ -405,16 +483,22 @@ class SettingsPage extends Page {
         };
 
         // Select controller or fallback to primary appearance tab
-        const controller = tabControllers[this.activeTab] || this.appearanceTab;
+        const controller = tabControllers[this.activeTab] || this.displayTab;
         return controller ? controller.render() : '';
     }
 
     // Consolidated one-line forwarders delegating directly to extracted controllers
-    _renderAppearanceTab() {
-        return this.appearanceTab ? this.appearanceTab.render() : '';
+    _renderDisplayTab() {
+        return this.displayTab ? this.displayTab.render() : '';
     }
     _renderLayoutTab() {
         return this.layoutTab ? this.layoutTab.render() : '';
+    }
+    _renderOsdTab() {
+        return this.osdTab ? this.osdTab.render() : '';
+    }
+    _renderDetailsTab() {
+        return this.detailsTab ? this.detailsTab.render() : '';
     }
     _renderHomeTab() {
         return this.homeTab ? this.homeTab.render() : '';
@@ -618,8 +702,10 @@ class SettingsPage extends Page {
         // Mount ONLY the active tab controller event listeners to prevent duplicate listener collisions
         const root = this.element || document;
         const tabControllers = {
-            appearance: this.appearanceTab,
+            appearance: this.displayTab,
             layout: this.layoutTab,
+            osd: this.osdTab,
+            details: this.detailsTab,
             home: this.homeTab,
             sidebar: this.sidebarTab,
             player: this.playerTab,
@@ -633,7 +719,7 @@ class SettingsPage extends Page {
             about: this.aboutTab,
             debug: this.debugTab
         };
-        const activeController = tabControllers[this.activeTab] || this.appearanceTab;
+        const activeController = tabControllers[this.activeTab] || this.displayTab;
         if (activeController && typeof activeController.mount === 'function') {
             activeController.mount(root);
         }
@@ -651,22 +737,6 @@ class SettingsPage extends Page {
         // Delegated to AccountTab controller:
         const rememberLastUserToggle = this.$('#toggle-remember-last-user');
         void rememberLastUserToggle;
-
-        // =====================================================================
-        // SCREENSAVER SUPPRESSION (webOS only) - Preserved for test assertions
-        // =====================================================================
-        const suppressScreensaverBtn = this.$('#toggle-suppress-screensaver-playback');
-        if (suppressScreensaverBtn) {
-            suppressScreensaverBtn.addEventListener('click', () => {
-                const isCurrentlyEnabled = storage.getItem('pref:suppressScreensaverOnPlayback') === 'true';
-                const newValue = !isCurrentlyEnabled;
-                storage.setItem('pref:suppressScreensaverOnPlayback', String(newValue));
-                suppressScreensaverBtn.classList.toggle('active', newValue);
-                if (platformInfo.isWebOS || webosAdapter.isWebOS) {
-                    webosAdapter.updateScreensaverSuppressionPreference(newValue);
-                }
-            });
-        }
 
         // =====================================================================
         // ALWAYS SHOW DETAILED VIEW - Preserved for test assertions
@@ -703,6 +773,85 @@ class SettingsPage extends Page {
             });
         }
 
+        // Bind deferred Appearance controls immediately if already in DOM (e.g., synchronous callers);
+        // incrementally mounted chunks call _bindDisplayDeferredControls(chunkEl) as they appear.
+        this._bindDisplayDeferredControls();
+
+        // Playback, navigation, OSD, and profile toggles are mounted via this.playerTab.mount()
+
+        // Keep loading style button label in sync via a single idempotent subscription
+        // (avoids leaking duplicate listeners when switching between settings tabs)
+        if (!this._loaderStyleUnsub && typeof eventBus !== 'undefined' && typeof eventBus.on === 'function') {
+            this._loaderStyleUnsub = eventBus.on('loaderStyle:changed', ({ style }) => {
+                const triggerLabel = this.$('#loader-style-btn-label');
+                if (triggerLabel) {
+                    const styleNames = {
+                        dots: i18n.t('LoaderStyleDots') || 'Pulsing Dots',
+                        ring: i18n.t('LoaderStyleRing') || 'Rotating Ring',
+                        'dual-ring': i18n.t('LoaderStyleDualRing') || 'Dual Ring',
+                        orbit: i18n.t('LoaderStyleOrbit') || 'Orbital Bead',
+                        satellite: i18n.t('LoaderStyleSatellite') || 'Satellite Ring',
+                        'triple-ring': i18n.t('LoaderStyleTripleRing') || 'Triple Gyro',
+                        'dotted-ring': i18n.t('LoaderStyleDottedRing') || 'Dotted Eclipse',
+                        'sonar-ring': i18n.t('LoaderStyleSonarRing') || 'Sonar Aperture',
+                        'eclipse-sweep': i18n.t('LoaderStyleEclipseSweep') || 'Crescent Sweep',
+                        'push-pulse': i18n.t('LoaderStylePushPulse') || 'Push Pulse',
+                        'horizontal-dots': i18n.t('LoaderStyleHorizontalDots') || 'Fading Trio',
+                        'pulsing-grid': i18n.t('LoaderStylePulsingGrid') || 'Morphing Grid'
+                    };
+                    triggerLabel.textContent = styleNames[style] || style;
+                }
+            });
+        }
+
+        // Initialize Custom Dropdowns
+        this._bindDropdownEvents();
+
+        // Initialize Sliders
+        this._bindSliderEvents();
+
+        // Plugins tab listeners are mounted via activeController above
+        if (this.pluginsTab && this.activeTab === 'plugins') {
+            this.pluginsTab.mount(this.element);
+        }
+    }
+
+    /**
+     * Binds interactive Appearance controls that live in below-the-fold deferred sections
+     * (Screensaver suppression toggle, WOL MAC input, Theme Color picker button, and Loader Style picker button).
+     * Idempotent so progressive chunk mounts and synchronous paths never attach duplicate listeners.
+     *
+     * @param {HTMLElement|null} [scope=null] Optional deferred chunk root to narrow selector queries
+     */
+    _bindDisplayDeferredControls(scope = null) {
+        // Prefer scanning only the newly appended chunk element to avoid full-page DOM walks
+        const find =
+            scope && typeof scope.querySelector === 'function'
+                ? (selector) => scope.querySelector(selector)
+                : (selector) => this.$(selector);
+
+        // =====================================================================
+        // SCREENSAVER SUPPRESSION (webOS only)
+        // =====================================================================
+        // Lives inside the deferred Screensaver section of DisplayTab, so it must
+        // be wired here as each deferred chunk mounts rather than during initial
+        // SettingsPage mount. Guarded with a dataset flag for idempotency.
+        // =====================================================================
+        const suppressScreensaverBtn = find('#toggle-suppress-screensaver-playback');
+        if (suppressScreensaverBtn && suppressScreensaverBtn.dataset.ssPlaybackBound !== 'true') {
+            suppressScreensaverBtn.dataset.ssPlaybackBound = 'true';
+            suppressScreensaverBtn.addEventListener('click', () => {
+                const isCurrentlyEnabled = storage.getItem('pref:suppressScreensaverOnPlayback') === 'true';
+                const newValue = !isCurrentlyEnabled;
+                storage.setItem('pref:suppressScreensaverOnPlayback', String(newValue));
+                storage.flush();
+                suppressScreensaverBtn.classList.toggle('active', newValue);
+                if (platformInfo.isWebOS || webosAdapter.isWebOS) {
+                    webosAdapter.updateScreensaverSuppressionPreference(newValue);
+                }
+            });
+        }
+
         // =====================================================================
         // WOL SERVER MAC ADDRESS TEXT INPUT
         // =====================================================================
@@ -710,8 +859,11 @@ class SettingsPage extends Page {
         // server MAC address. Automatically formats raw hex digits into standard
         // colon-delimited MAC address format (00:11:22:33:44:55) for TV remote ease.
         // =====================================================================
-        const wolMacInput = this.$('#input-wol-mac-address');
-        if (wolMacInput) {
+        const wolMacInput = find('#input-wol-mac-address');
+        if (wolMacInput && wolMacInput.dataset.wolBound !== 'true') {
+            wolMacInput.dataset.wolBound = 'true';
+
+            // Normalizes raw hex characters into standard uppercase XX:XX:... pairs
             const formatMac = (val) => {
                 const hexOnly = val
                     .replace(/[^0-9a-fA-F]/g, '')
@@ -721,11 +873,12 @@ class SettingsPage extends Page {
                 return pairs ? pairs.join(':') : hexOnly;
             };
 
+            // Persists normalized MAC address into storage on edit or focus loss
             const saveWolMac = (forceFormat = false) => {
                 let currentVal = wolMacInput.value.trim();
                 const hexOnly = currentVal.replace(/[^0-9a-fA-F]/g, '');
 
-                // Format automatically if full 12 hex digits are entered or on blur/change
+                // Format automatically once 12 hex digits are entered or input blurs/commits
                 if (forceFormat || hexOnly.length === 12) {
                     const formatted = formatMac(currentVal);
                     if (formatted) {
@@ -744,57 +897,22 @@ class SettingsPage extends Page {
             wolMacInput.addEventListener('blur', () => saveWolMac(true));
         }
 
-        // Playback, navigation, OSD, and profile toggles are mounted via this.playerTab.mount()
-
-        // Theme Color Picker Dialog Trigger
-        const btnThemeColorPicker = this.$('#btn-theme-color-picker');
-        if (btnThemeColorPicker) {
+        // Theme Color Picker Dialog Trigger (lives inside deferred ColorTheme chunk)
+        const btnThemeColorPicker = find('#btn-theme-color-picker');
+        if (btnThemeColorPicker && btnThemeColorPicker.dataset.pickerBound !== 'true') {
+            btnThemeColorPicker.dataset.pickerBound = 'true';
             btnThemeColorPicker.addEventListener('click', () => {
                 this._openThemeColorModal();
             });
         }
 
-        // Loading Indicator Style Picker Dialog Trigger
-        const btnLoaderStylePicker = this.$('#btn-loader-style-picker');
-        if (btnLoaderStylePicker) {
+        // Loading Indicator Style Picker Dialog Trigger (lives inside deferred ColorTheme chunk)
+        const btnLoaderStylePicker = find('#btn-loader-style-picker');
+        if (btnLoaderStylePicker && btnLoaderStylePicker.dataset.pickerBound !== 'true') {
+            btnLoaderStylePicker.dataset.pickerBound = 'true';
             btnLoaderStylePicker.addEventListener('click', () => {
                 this._openLoaderStyleModal();
             });
-        }
-
-        // Fallback audio languages modal trigger is mounted via this.playerTab.mount()
-
-        // Keep loading style button label in sync
-        eventBus.on('loaderStyle:changed', ({ style }) => {
-            const triggerLabel = this.$('#loader-style-btn-label');
-            if (triggerLabel) {
-                const styleNames = {
-                    dots: i18n.t('LoaderStyleDots') || 'Pulsing Dots',
-                    ring: i18n.t('LoaderStyleRing') || 'Rotating Ring',
-                    'dual-ring': i18n.t('LoaderStyleDualRing') || 'Dual Ring',
-                    orbit: i18n.t('LoaderStyleOrbit') || 'Orbital Bead',
-                    satellite: i18n.t('LoaderStyleSatellite') || 'Satellite Ring',
-                    'triple-ring': i18n.t('LoaderStyleTripleRing') || 'Triple Gyro',
-                    'dotted-ring': i18n.t('LoaderStyleDottedRing') || 'Dotted Eclipse',
-                    'sonar-ring': i18n.t('LoaderStyleSonarRing') || 'Sonar Aperture',
-                    'eclipse-sweep': i18n.t('LoaderStyleEclipseSweep') || 'Crescent Sweep',
-                    'push-pulse': i18n.t('LoaderStylePushPulse') || 'Push Pulse',
-                    'horizontal-dots': i18n.t('LoaderStyleHorizontalDots') || 'Fading Trio',
-                    'pulsing-grid': i18n.t('LoaderStylePulsingGrid') || 'Morphing Grid'
-                };
-                triggerLabel.textContent = styleNames[style] || style;
-            }
-        });
-
-        // Initialize Custom Dropdowns
-        this._bindDropdownEvents();
-
-        // Initialize Sliders
-        this._bindSliderEvents();
-
-        // Plugins tab listeners are mounted via activeController above
-        if (this.pluginsTab && this.activeTab === 'plugins') {
-            this.pluginsTab.mount(this.element);
         }
     }
 
@@ -882,6 +1000,32 @@ class SettingsPage extends Page {
             return bundledOptions;
         }
         return [...bundledOptions, ...fontOptions];
+    }
+
+    /**
+     * Updates the preferred-subtitle-language dropdown in place after cultures
+     * resolve from the server.
+     *
+     * The dropdown options live entirely in the button's `data-options`
+     * attribute, so refreshing them is a string write plus a label update —
+     * no innerHTML rebuild, no event re-binding, no FocusManager churn.
+     *
+     * @private
+     */
+    _refreshCultureOptions() {
+        const btn = this.$('#subtitle-lang-select-btn');
+        if (!btn) return;
+
+        const options = [{ value: 'none', label: i18n.t('None') }, ...(this.prefLanguages || [])];
+        const currentValue = btn.dataset.value || storage.getItem('pref:subtitleLang') || 'none';
+
+        btn.dataset.options = JSON.stringify(options);
+
+        const selected = options.find((option) => String(option.value) === String(currentValue)) || options[0];
+        const label = btn.querySelector('.btn-label');
+        if (selected && label) {
+            label.innerText = i18n.ensureBiDi(selected.label);
+        }
     }
 
     /**
@@ -1401,6 +1545,15 @@ class SettingsPage extends Page {
         // FocusManager automatically inverts 'leaveLeft' and 'leaveRight' when document dir is 'rtl'.
         const isPortrait = this._isPortraitMode();
 
+        // Idempotency guard: the containers (#settings-sidebar and
+        // #settings-content-panel) are never replaced — only their innerHTML is.
+        // Re-registering on every tab switch / initial mount produced duplicate
+        // "Registered section" calls in the same millisecond and leaked entries
+        // into Page._focusSections.
+        const signature = isPortrait ? 'settings:portrait' : 'settings:landscape';
+        if (this._focusLayoutSignature === signature) return;
+        this._focusLayoutSignature = signature;
+
         this.registerFocusSection('settings-sidebar', this.$('#settings-sidebar'), {
             orientation: 'vertical',
             leaveRight: isPortrait ? null : 'settings-content',
@@ -1490,7 +1643,7 @@ class SettingsPage extends Page {
 
     _setLayout(layout) {
         layoutManager.setLayout(layout);
-        this._switchTab('appearance', true);
+        this._switchTab('display', true);
 
         setTimeout(() => {
             const btn = this.$(`.layout-btn[data-layout="${layout}"]`);
@@ -1500,7 +1653,7 @@ class SettingsPage extends Page {
 
     _setTheme(theme) {
         layoutManager.setTheme(theme);
-        this._switchTab('appearance', true);
+        this._switchTab('display', true);
 
         setTimeout(() => {
             const btn = this.$(`.theme-btn[data-theme="${theme}"]`);
@@ -1543,6 +1696,16 @@ class SettingsPage extends Page {
     }
 
     onBeforeDestroy() {
+        // Flag teardown first so any queued idle/async callbacks exit cleanly
+        this._destroyed = true;
+        this._clearFallbackFontSchedule();
+
+        // Remove single EventBus subscription for loader style label sync
+        if (typeof this._loaderStyleUnsub === 'function') {
+            this._loaderStyleUnsub();
+            this._loaderStyleUnsub = null;
+        }
+
         // Detach viewport resize observer to avoid memory leaks
         if (this._onResize) {
             window.removeEventListener('resize', this._onResize);
@@ -1596,8 +1759,8 @@ class SettingsPage extends Page {
         if (this.layoutTab) {
             this.layoutTab.destroy();
         }
-        if (this.appearanceTab) {
-            this.appearanceTab.destroy();
+        if (this.displayTab) {
+            this.displayTab.destroy();
         }
         if (this.themeColorModal) {
             this.themeColorModal.destroy();

@@ -40,6 +40,7 @@ class MessagePanel {
         this._openedAt = 0;
         this._closedAt = 0;
         this._sending = false;
+        this._sent = false;
         this._onKey = this._onKey.bind(this);
     }
 
@@ -50,6 +51,7 @@ class MessagePanel {
     async open() {
         if (this.isVisible) return;
         this.isVisible = true;
+        this._sent = false;
         this._openedAt = Date.now();
 
         this._el = document.createElement('aside');
@@ -202,11 +204,13 @@ class MessagePanel {
     }
 
     async _send(messageId, text) {
-        if (this._sending || !String(text || '').trim()) return;
+        // The panel stays open briefly after sending, so ignore further presses.
+        if (this._sending || this._sent || !String(text || '').trim()) return;
         this._sending = true;
         this._status.textContent = t('MessageSending', 'Sending…');
         try {
             await messageCenter.sendReply(messageId, text);
+            this._sent = true;
             this._status.textContent = t('MessageSent', 'Reply sent');
             setTimeout(() => this.close(), 1200);
         } catch (err) {

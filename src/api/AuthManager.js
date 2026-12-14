@@ -28,7 +28,7 @@
 
 import { eventBus } from '../core/EventBus.js';
 import { state } from '../core/StateManager.js';
-import { api, ServerUnreachableError, sendWakeOnLan } from './ApiClient.js';
+import { api, ServerUnreachableError, sendWakeOnLan, cancelWakeOnLan } from './ApiClient.js';
 import { tizenAdapter } from '../tizen/TizenAdapter.js';
 import { webosAdapter } from '../webos/WebOSAdapter.js';
 import { desktopAdapter } from '../desktop/DesktopAdapter.js';
@@ -39,6 +39,7 @@ import { buildJellyfinProfile, clearCapabilitiesCache } from './DeviceProfile.js
 import { focusManager } from '../ui/FocusManager.js';
 import { imageCache } from '../utils/ImageCache.js';
 import { customHeaders } from '../utils/CustomHeaders.js';
+import { idleGate } from '../utils/IdleGate.js';
 import { logger } from '../utils/Logger.js';
 
 const log = logger.create('AuthManager');
@@ -67,7 +68,11 @@ const STORAGE_KEYS = {
 
     // --- Server names map ---
     /** Maps serverUrl -> serverName for displaying friendlier names in saved servers */
-    SERVER_NAMES: 'litefin:serverNames'
+    SERVER_NAMES: 'litefin:serverNames',
+
+    // --- Server info map ---
+    /** Maps serverUrl -> /System/Info/Public payload for optimistic session restores */
+    SERVER_INFO_MAP: 'litefin:serverInfoMap'
 };
 
 /**
@@ -144,12 +149,19 @@ class AuthManager {
         // after the entry page's data is on the wire).
         this._splashHidden = false;
         this._pendingCapsAfterSplash = false;
+        // Pending IdleGate task handle for deferred capability probing & upload
+        this._capsReportTask = null;
+
+        // Track in-flight optimistic background token validation promise and state
+        this._isVerificationPending = false;
+        this._verificationPromise = null;
+
         eventBus.on('app:hideSplash', () => {
             this._splashHidden = true;
             if (this._pendingCapsAfterSplash) {
                 this._pendingCapsAfterSplash = false;
-                log.info('Splash hidden - flushing deferred capabilities report');
-                this._reportCapabilitiesNow();
+                log.info('Splash hidden - scheduling deferred capabilities report');
+                this._scheduleDeferredCapabilitiesReport();
             }
         });
     }
@@ -312,29 +324,37 @@ class AuthManager {
         // Arm ApiClient with the saved credentials
         api.setServer(serverUrl);
         api.setAuth(session.accessToken, session.userId);
+
+        // Restore cached server:info synchronously so api.isEmby() / isJF12Plus()
+        // and stream URL builders work immediately during optimistic boot.
+        try {
+            const rawInfoMap = storage.getItem(STORAGE_KEYS.SERVER_INFO_MAP);
+            if (rawInfoMap) {
+                const infoMap = JSON.parse(rawInfoMap);
+                if (infoMap[serverUrl]) {
+                    state.set('server:info', infoMap[serverUrl]);
+                }
+            }
+        } catch (e) {
+            log.warn('Failed to restore cached server:info:', e);
+        }
+
         log.info('API configured with saved credentials');
 
         // =====================================================================
         // WAKE-ON-LAN (WOL) INVOCATION
         // =====================================================================
         // If Wake-on-LAN on startup is enabled and a server MAC address exists
-        // in settings, we broadcast the Magic Packet early to wake up the
-        // server, then take the BLOCKING validation path: the user explicitly
-        // asked the app to wait for a sleeping server to boot, so there is
-        // nothing useful to render optimistically.
+        // in settings, take the BLOCKING validation path. We DO NOT fire the
+        // Magic Packet prematurely at 0ms before checking if the server is
+        // already awake; if the initial probe fails or times out, WOL is
+        // broadcast immediately by _blockingRestoreSession.
         // =====================================================================
         const enableWol = storage.getItem('pref:enableWolOnStartup') === 'true';
         const wolMac = storage.getItem('pref:wolMacAddress');
 
         if (enableWol && wolMac) {
-            log.info(`Wake-on-LAN on startup is active. Sending Magic Packet to ${wolMac}...`);
-            // Fire packet asynchronously and don't block the startup pipeline.
-            // If the server was already running, the connection will succeed instantly.
-            // If it was asleep, our retry loop below will wait for it to boot.
-            sendWakeOnLan(wolMac).catch((err) => {
-                log.warn('Failed to send WOL magic packet:', err);
-            });
-
+            log.info(`Wake-on-LAN on startup is active. Verifying server reachability before WOL dispatch...`);
             return this._blockingRestoreSession(session, sessions, activeUserId);
         }
 
@@ -414,6 +434,9 @@ class AuthManager {
         const maxAttempts = extendedWait ? 25 : 6;
         const retryDelayMs = 3000;
 
+        // Track whether Wake-on-LAN packet has been dispatched during this restore attempt
+        let wolDispatched = false;
+
         // Active authenticated user object resolved from validation probe
         let user = null;
 
@@ -424,13 +447,22 @@ class AuthManager {
 
                     // Fire getPublicInfo in parallel with getCurrentUser.
                     // We use shorter timeouts on retries to fail-fast and move onto the next try.
+                    // Suppress global api:offline events and nested WOL timeout loops here because
+                    // _blockingRestoreSession owns the boot WOL retry cycle; routing to /offline
+                    // on attempt 1 would flash OfflinePage while the server is still waking up.
                     const currentTimeout = attempt === 1 ? 5000 : 3000;
-                    const userPromise = api.getCurrentUser({ timeout: currentTimeout });
+                    const probeOptions = {
+                        timeout: currentTimeout,
+                        suppressOfflineEvent: true,
+                        _isWolTimeoutRetry: true
+                    };
+                    const userPromise = api.getCurrentUser(probeOptions);
 
                     const serverInfoPromise = api
-                        .getPublicInfo()
+                        .getPublicInfo(probeOptions)
                         .then((info) => {
                             state.set('server:info', info);
+                            this._saveServerInfo(api.serverUrl, info);
                         })
                         .catch((e) => log.warn(`Failed to fetch server info on attempt ${attempt}:`, e));
 
@@ -443,12 +475,28 @@ class AuthManager {
                         await serverInfoPromise;
                     } catch (_) {}
 
+                    // Server is confirmed online — cancel any active WOL retry loops immediately
+                    cancelWakeOnLan();
+
                     // Break out of the retry loop upon successful connection
                     break;
                 } catch (error) {
                     log.warn(`Token validation failed on attempt ${attempt}/${maxAttempts}:`, error);
 
                     const isUnreachable = this._isUnreachableError(error);
+
+                    // Only fire Wake-on-LAN when the server is verified unreachable/timed out
+                    const enableWol = storage.getItem('pref:enableWolOnStartup') === 'true';
+                    const wolMac = storage.getItem('pref:wolMacAddress');
+                    if (isUnreachable && enableWol && wolMac && !wolDispatched) {
+                        wolDispatched = true;
+                        log.info(
+                            `Initial server probe unreachable. Broadcasting Wake-on-LAN magic packet to ${wolMac}...`
+                        );
+                        sendWakeOnLan(wolMac, { urgent: true }).catch((err) => {
+                            log.warn('Failed to send WOL magic packet:', err);
+                        });
+                    }
 
                     // If this is the last allowed attempt, or the error is a definitive failure
                     // (like 401/403 Unauthorized which won't change on retry), propagate it.
@@ -506,6 +554,34 @@ class AuthManager {
     }
 
     /**
+     * Check if background token validation is currently in flight.
+     * Used by boot screens (like ProfilesPage) to avoid dropping the splash
+     * screen prematurely while reachability is still undetermined.
+     *
+     * @returns {boolean} True if background token validation is actively running
+     */
+    isValidationPending() {
+        return Boolean(this._isVerificationPending);
+    }
+
+    /**
+     * Await completion of the background token validation probe.
+     * Safe to invoke at any point: resolves immediately if no validation is pending.
+     *
+     * @returns {Promise<boolean>} True if session validated, false if rejected or unreachable
+     */
+    async waitForValidation() {
+        if (this._verificationPromise) {
+            try {
+                return await this._verificationPromise;
+            } catch (_) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Background token verification for an optimistically restored session
      * (non-WOL path). Runs entirely off the boot critical path:
      *   • success: refreshes the stored session + user:data with the
@@ -521,35 +597,74 @@ class AuthManager {
      * @private
      */
     _verifyRestoredSession(session) {
-        api.getCurrentUser({ timeout: 8000 })
+        // Mark validation in-flight so UI coordinators can track readiness
+        this._isVerificationPending = true;
+
+        // Use a 3.5s timeout: fast enough to detect a dead/unreachable host quickly
+        // while still giving remote reverse proxies sufficient handshake latency.
+        this._verificationPromise = api
+            .getCurrentUser({ timeout: 3500 })
             .then((user) => {
                 log.info('Background token validation succeeded:', user?.Name);
+
+                // Refresh server:info in the background so server type/version stays
+                // current and existing installs without cached serverInfoMap self-heal.
+                api.getPublicInfo({ timeout: 3500 })
+                    .then((info) => {
+                        if (info) {
+                            state.set('server:info', info);
+                            this._saveServerInfo(api.serverUrl, info);
+                        }
+                    })
+                    .catch((e) => log.debug('Background server info refresh failed:', e));
+
+                // Commit updated user details to persistent storage
                 this._saveSession({
                     userId: user.Id,
                     accessToken: session.accessToken,
                     userName: user.Name || '',
                     primaryImageTag: user.PrimaryImageTag || null
                 });
+
+                // Update authoritative user and server state
                 state.set('user:data', user);
+                state.set('server:connected', true);
+                state.set('server:offline', false);
                 state.set('user:sessionCount', this._loadSessions().length);
+
+                // Notify interested subsystems of verified credentials
                 eventBus.emit('auth:verified');
+                return true;
             })
             .catch((error) => {
+                // Handle token invalidation vs unreachability
                 if (error.status === 401 || error.status === 403) {
                     log.warn('Optimistically restored session was rejected — pruning session.');
                     this._onUnauthorized();
+                    return false;
                 } else if (this._isUnreachableError(error)) {
                     log.warn('Server unreachable during background session validation.');
                     state.set('server:connected', false);
                     state.set('server:offline', true);
+
+                    // Signal global offline routing
                     eventBus.emit('auth:server-unreachable');
+                    return false;
                 } else {
                     log.warn(
                         `Unexpected background validation error (status ${error.status ?? '??'}) — preserving session.`,
                         error
                     );
+                    return true;
                 }
+            })
+            .finally(() => {
+                // Clear in-flight markers once settled
+                this._isVerificationPending = false;
+                this._verificationPromise = null;
             });
+
+        return this._verificationPromise;
     }
 
     /**
@@ -569,12 +684,51 @@ class AuthManager {
     establishSessionTelemetry() {
         if (!this.isAuthenticated()) return;
 
-        api.reportCapabilities({
-            ...SUPPORTED_CAPABILITIES,
-            DeviceProfile: buildJellyfinProfile()
-        }).catch((e) => log.error('✗ Failed to report capabilities on restore:', e));
+        // Defer TizenProfile hardware probing + POST /Sessions/Capabilities/Full
+        // until navigation/scroll settles so Home first-paint & D-pad input stay fast.
+        this._scheduleDeferredCapabilitiesReport();
 
+        // Keep WebSocket connection immediate for live session/sync events
         api.openWebSocket();
+    }
+
+    /**
+     * Cancels any queued deferred capability probe/report task.
+     * @private
+     */
+    _cancelDeferredCapabilitiesReport() {
+        if (this._capsReportTask) {
+            idleGate.cancel(this._capsReportTask);
+            this._capsReportTask = null;
+        }
+    }
+
+    /**
+     * Schedules capability profile construction (buildJellyfinProfile) and
+     * POST /Sessions/Capabilities/Full behind idleGate so synchronous TV codec
+     * and capability probes never compete with early Home rendering or scrolling.
+     *
+     * Passes maxWaitMs = 0 (unbounded idle wait) because capability telemetry is
+     * strictly background housekeeping and must never force-fire mid-scroll at
+     * an arbitrary deadline if the user is actively browsing.
+     *
+     * @private
+     */
+    _scheduleDeferredCapabilitiesReport() {
+        this._cancelDeferredCapabilitiesReport();
+
+        this._capsReportTask = idleGate.runWhenIdle(
+            () => {
+                this._capsReportTask = null;
+                if (!this.isAuthenticated()) return;
+
+                this._reportCapabilitiesNow();
+            },
+            // Require 3 seconds of unbroken input/scroll quietness and pass
+            // 0 for maxWaitMs so active TV navigation never hits a forced probe.
+            3000,
+            0
+        );
     }
 
     // ========================================================================
@@ -612,18 +766,13 @@ class AuthManager {
         }
 
         // =====================================================================
-        // WAKE-ON-LAN (WOL) INVOCATION FOR CONNECT TO SERVER
+        // WAKE-ON-LAN (WOL) CONFIGURATION FOR CONNECT TO SERVER
         // =====================================================================
-        // Read Wake-on-LAN preference settings directly from global storage
+        // Read Wake-on-LAN preference settings directly from global storage.
+        // We do not dispatch WOL unconditionally before probing; if the first
+        // connection probe fails or times out, WOL is broadcast immediately.
         const enableWol = storage.getItem('pref:enableWolOnStartup') === 'true';
         const wolMac = storage.getItem('pref:wolMacAddress');
-
-        if (enableWol && wolMac) {
-            log.info(`Wake-on-LAN is enabled. Triggering Magic Packet for server connect to ${wolMac}...`);
-            sendWakeOnLan(wolMac).catch((err) => {
-                log.warn('Failed to send WOL magic packet during connectToServer:', err);
-            });
-        }
 
         // Read Extended Wait preference key to allow cold shutdown server boots (~90s total)
         const extendedWait = storage.getItem('pref:enableWolExtendedWait') === 'true';
@@ -632,14 +781,24 @@ class AuthManager {
         const maxAttempts = enableWol && wolMac ? (extendedWait ? 25 : 6) : 1;
         const retryDelayMs = 3000;
         let lastError = null;
+        let wolDispatched = false;
 
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
                 log.info(`Attempting server connection probe (attempt ${attempt}/${maxAttempts})...`);
 
-                // Short timeout per probe so UI doesn't lock up on dead addresses
+                // Short timeout per probe so UI doesn't lock up on dead addresses.
+                // When WOL is active, suppress api:offline and nested WOL timeout retries so
+                // connectToServer can finish its wake-up loop without redirecting to /offline.
                 const currentTimeout = attempt === 1 ? 5000 : 3000;
-                const info = await api.getPublicInfo({ timeout: currentTimeout });
+                const probeOptions =
+                    enableWol && wolMac
+                        ? { timeout: currentTimeout, suppressOfflineEvent: true, _isWolTimeoutRetry: true }
+                        : { timeout: currentTimeout };
+                const info = await api.getPublicInfo(probeOptions);
+
+                // Connection succeeded — immediately cancel any pending Wake-on-LAN retry cycles
+                cancelWakeOnLan();
 
                 // Persist the server URL
                 storage.setItem(STORAGE_KEYS.SERVER_URL, serverUrl);
@@ -660,6 +819,7 @@ class AuthManager {
                 state.set('server:connected', true);
                 state.set('server:offline', false);
                 state.set('server:info', info);
+                this._saveServerInfo(serverUrl, info);
 
                 eventBus.emit('auth:serverConnected', info);
 
@@ -668,6 +828,17 @@ class AuthManager {
             } catch (error) {
                 lastError = error;
                 log.warn(`Connection attempt ${attempt}/${maxAttempts} failed:`, error);
+
+                // If connection probe failed and WOL is enabled, broadcast Magic Packet now that we know server is asleep
+                if (attempt === 1 && enableWol && wolMac && !wolDispatched) {
+                    wolDispatched = true;
+                    log.info(
+                        `Initial connection probe failed; server may be asleep. Broadcasting Wake-on-LAN to ${wolMac}...`
+                    );
+                    sendWakeOnLan(wolMac, { urgent: true }).catch((wolErr) => {
+                        log.warn('Failed to send WOL magic packet during connectToServer:', wolErr);
+                    });
+                }
 
                 // Wait before next retry iteration if more attempts remain
                 if (attempt < maxAttempts) {
@@ -1148,6 +1319,8 @@ class AuthManager {
      */
     async logout() {
         log.info('Logging out current user...');
+        this._pendingCapsAfterSplash = false;
+        this._cancelDeferredCapabilitiesReport();
 
         /*
          * ====================================================================
@@ -1365,6 +1538,20 @@ class AuthManager {
             }));
     }
 
+    /**
+     * Clear all saved servers, stored sessions, and cached server metadata.
+     * Used from the login screen to wipe stale server entries without triggering
+     * an auth:logout navigation event.
+     */
+    clearSavedServers() {
+        log.info('Clearing all saved servers and stored sessions...');
+        storage.setItem(STORAGE_KEYS.SERVER_SESSIONS, JSON.stringify({}));
+        storage.removeItem(STORAGE_KEYS.SERVER_NAMES);
+        storage.removeItem(STORAGE_KEYS.SERVER_INFO_MAP);
+        storage.removeItem(STORAGE_KEYS.ACTIVE_USER);
+        storage.removeItem(STORAGE_KEYS.SERVER_URL);
+    }
+
     // ========================================================================
     // Event Handlers
     // ========================================================================
@@ -1399,6 +1586,10 @@ class AuthManager {
         }
 
         log.warn('Unauthorized — session expired');
+        this._pendingCapsAfterSplash = false;
+        if (typeof this._cancelDeferredCapabilitiesReport === 'function') {
+            this._cancelDeferredCapabilitiesReport();
+        }
 
         const activeUserId = storage.getItem(STORAGE_KEYS.ACTIVE_USER);
 
@@ -1533,6 +1724,27 @@ class AuthManager {
         const map = this._loadAllServerSessions();
         map[serverUrl] = sessions;
         storage.setItem(STORAGE_KEYS.SERVER_SESSIONS, JSON.stringify(map));
+    }
+
+    /**
+     * Persist /System/Info/Public metadata per serverUrl so optimistic session
+     * restores know the server type (Emby vs Jellyfin) and version before any
+     * network requests complete.
+     *
+     * @param {string} serverUrl
+     * @param {Object} info
+     * @private
+     */
+    _saveServerInfo(serverUrl, info) {
+        if (!serverUrl || !info) return;
+        try {
+            const raw = storage.getItem(STORAGE_KEYS.SERVER_INFO_MAP);
+            const map = raw ? JSON.parse(raw) : {};
+            map[serverUrl] = info;
+            storage.setItem(STORAGE_KEYS.SERVER_INFO_MAP, JSON.stringify(map));
+        } catch (e) {
+            log.warn('Failed to persist server:info map:', e);
+        }
     }
 
     /**

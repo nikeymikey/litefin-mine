@@ -7,11 +7,11 @@ import { readFileSync } from 'node:fs';
  * Library Row Recycling & Image Pre-warming Optimization Test Suite
  * ============================================================================
  * Verifies that:
- * 1. LazyLoader rootMargin is reduced from 0.8 to 0.35 viewport heights.
+ * 1. LazyLoader rootMargin uses a wide fixed-pixel vertical lookahead.
  * 2. IntersectionObserver callback loads the intersecting image directly without
  *    cascading _batchPreloadImages on every intersecting card.
- * 3. _hookGridCards accepts an eagerLoad flag (defaulting to false) to register
- *    recycled cards with IntersectionObserver instead of synchronously force-loading.
+ * 3. _hookGridCards accepts an eagerLoad flag (defaulting to false); recycled cards
+ *    are not force-loaded synchronously (the grid loads rows around the focus itself).
  * 4. _syncVirtualGrid separates critical DOM recycling and immediate focus cache
  *    invalidation from speculative image work.
  * 5. _schedulePreWarm debounces image pre-warming by 150ms and cancels during rapid motion.
@@ -23,11 +23,12 @@ test('LazyLoader: rootMargin calibrated and redundant batch preloading removed f
     // Read LazyLoader source code
     const lazySource = readFileSync(new URL('../src/utils/LazyLoader.js', import.meta.url), 'utf8');
 
-    // 1. Verify rootMargin is reduced to ~0.35 viewport heights (approx 1 row ahead)
+    // 1. Verify rootMargin keeps a wide fixed-pixel vertical lookahead covering below-the-fold home rows
     assert.strictEqual(
-        lazySource.includes('rootMargin: `${Math.ceil(window.innerHeight * 0.35)}px`'),
+        lazySource.includes("const IO_ROOT_MARGIN = '1800px 300px';") &&
+            lazySource.includes('rootMargin: IO_ROOT_MARGIN,'),
         true,
-        'LazyLoader IntersectionObserver rootMargin must be 0.35 viewport heights'
+        'LazyLoader IntersectionObserver rootMargin must use the 1800px vertical lookahead constant'
     );
 
     // 2. Verify _batchPreloadImages is NOT called inside the IntersectionObserver callback
@@ -58,16 +59,17 @@ test('LibraryPage: _hookGridCards registers cards with observers without synchro
         '_hookGridCards must accept eagerLoad flag defaulting to false'
     );
 
-    // Verify eagerLoad guards forceLoad and non-eager paths observe via IntersectionObserver
+    // Verify eagerLoad guards forceLoad; grid images are loaded by the grid itself
+    // (_loadVisibleGridRows), not by the IntersectionObserver
     assert.strictEqual(
-        librarySource.includes('if (eagerLoad) {'),
+        librarySource.includes('if (img && eagerLoad) {'),
         true,
         '_hookGridCards must conditionally check eagerLoad'
     );
     assert.strictEqual(
-        librarySource.includes('lazyLoader.observer.observe(img)'),
+        librarySource.includes('_loadVisibleGridRows(') && !librarySource.includes('lazyLoader.observer.observe(img)'),
         true,
-        '_hookGridCards must register images with lazyLoader.observer when eagerLoad is false'
+        'the grid must load the rows around the focus itself, not through the IntersectionObserver'
     );
 
     // Verify initial viewport render passes eagerLoad = true
@@ -135,7 +137,7 @@ test('LibraryPage: _schedulePreWarm and _preWarmUpcomingRows deduplicate work an
 
     // 3. Verify _preWarmUpcomingRows defaults to 1 row lookahead
     assert.strictEqual(
-        librarySource.includes('_preWarmUpcomingRows(targetRow, rowCount = 1)'),
+        librarySource.includes('_preWarmUpcomingRows(targetRow, rowCount = 1, keep = false)'),
         true,
         '_preWarmUpcomingRows must default to 1 row lookahead'
     );

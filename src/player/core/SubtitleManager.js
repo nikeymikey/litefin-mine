@@ -134,9 +134,11 @@ export default class SubtitleManager {
         this._primaryTrack = null;          // Selected Jellyfin subtitle stream object
         this._primaryDelivery = DeliveryMethod.NONE;
         this._primaryCues = [];             // Parsed cue array for text-based rendering
-        this._activePrimaryCue = null;      // Currently displayed primary cue
+        this._activePrimaryCue = null;      // Currently displayed primary cue (legacy single reference)
+        this._activePrimaryCues = [];       // Currently displayed primary cues (multi-cue support)
         this._primaryActiveIndex = -1;      // Cached index for sequential search optimization
         this._primaryOffset = 0;            // User-applied timing offset in seconds
+        this._primaryMaxDuration = 10;      // Maximum duration across primary cues (for interval search)
 
         // ====================================================================
         // Secondary Subtitle State
@@ -146,8 +148,10 @@ export default class SubtitleManager {
         this._secondaryDelivery = DeliveryMethod.NONE;
         this._secondaryCues = [];
         this._activeSecondaryCue = null;
+        this._activeSecondaryCues = [];
         this._secondaryActiveIndex = -1;
         this._secondaryOffset = 0;
+        this._secondaryMaxDuration = 10;
 
         log.info('SubtitleManager initialized');
     }
@@ -212,6 +216,7 @@ export default class SubtitleManager {
         // high-fidelity ASS subtitle styling via LibassWasmRenderer and FontLoader.
         this._mediaAttachments = context.mediaAttachments || [];
         this._backendType = context.backendType;
+        this._selectNativeText = context.selectNativeText;
         // Verify that videoElement is a genuine HTMLVideoElement.
         // Proxy elements (like ExoVideoPlayer's surface placeholder <div>) must not
         // be passed to subtitle engines expecting real HTML5 media playback events.
@@ -259,9 +264,15 @@ export default class SubtitleManager {
     // Primary Subtitle
     // ========================================================================
 
+    canTryNativeText(streamIndex) {
+        const track = this._findSubtitleTrack(streamIndex);
+        return this._backendType === 'exoplayer' && this._playMethod === 'DirectPlay' &&
+            Boolean(this._selectNativeText && track && !track.IsExternal && !track.IsExternalUrl &&
+                ['subrip', 'srt', 'webvtt', 'vtt', 'mov_text', 'tx3g'].includes(track.Codec?.toLowerCase()));
+    }
+
     /**
-     * Set the primary subtitle track. Determines the best delivery method
-     * and sets up rendering accordingly.
+     * Set the primary subtitle track and configure its renderer.
      *
      * @param {number} streamIndex - Jellyfin subtitle stream index (-1 to disable)
      * @returns {Promise<string>} The delivery method chosen
@@ -269,6 +280,13 @@ export default class SubtitleManager {
     async setPrimaryTrack(streamIndex) {
         // Clear any existing primary subtitle
         this._clearPrimary();
+        const nativeLoad = {};
+        this._nativePrimaryLoad = nativeLoad;
+        const burnIn = PlayerSettings.get('subtitleBurnIn');
+        // Clear any prior native text selection once if we won't try native text for this track
+        if (burnIn === 'all' || !this.canTryNativeText(streamIndex)) {
+            this._selectNativeText?.(null);
+        }
 
         // =====================================================================
         // Burn-in guard: only suppress client rendering when the user has chosen
@@ -280,7 +298,6 @@ export default class SubtitleManager {
         // VOBSUB). Text tracks (ASS, SRT, VTT) are still served as External
         // files, so our ASSRenderer must still handle them — do NOT suppress.
         // =====================================================================
-        const burnIn = PlayerSettings.get('subtitleBurnIn');
         if (burnIn === 'all') {
             log.info(`Primary subtitle suppressed — server burn-in is active (mode: ${burnIn})`);
             this._onDeliveryChange({ primary: DeliveryMethod.NONE });
@@ -302,6 +319,16 @@ export default class SubtitleManager {
         }
 
         this._primaryTrack = track;
+
+        if (this.canTryNativeText(streamIndex)) {
+            this._primaryDelivery = DeliveryMethod.EMBEDDED_NATIVE;
+            const selected = await this._selectNativeText(track);
+            if (this._nativePrimaryLoad !== nativeLoad) return DeliveryMethod.NONE;
+            if (selected) {
+                this._onDeliveryChange({ primary: DeliveryMethod.EMBEDDED_NATIVE, track });
+                return DeliveryMethod.EMBEDDED_NATIVE;
+            }
+        }
 
         // Determine how to deliver this subtitle
         const delivery = this._determineDeliveryMethod(track);
@@ -446,9 +473,19 @@ export default class SubtitleManager {
         // Only handle if primary delivery is embedded native
         if (this._primaryDelivery !== DeliveryMethod.EMBEDDED_NATIVE) return;
 
-        // Clean text if present
+        // Clean text and extract position if present (prefer backend-supplied position when provided)
         if (data && data.text) {
-            data.text = SubtitleParser._cleanText(data.text);
+            const rawText = data.text;
+            const position = (data.position === 'top' || data.position === 'bottom')
+                ? data.position
+                : SubtitleParser._detectPosition('', rawText);
+            data.text = SubtitleParser._cleanText(rawText);
+            data.position = position;
+            data.cues = [{
+                text: data.text,
+                position,
+                duration: data.duration
+            }];
         }
 
         // Pass through to the primary cue callback
@@ -675,17 +712,19 @@ export default class SubtitleManager {
 
         // Reset primary active cue tracking reference
         this._activePrimaryCue = null;
+        this._activePrimaryCues = [];
         this._primaryActiveIndex = -1;
 
         // Reset secondary active cue tracking reference
         this._activeSecondaryCue = null;
+        this._activeSecondaryCues = [];
         this._secondaryActiveIndex = -1;
 
         // Force callback triggers with empty text to clear DOM text overlays immediately.
         // NOTE: We execute this unconditionally because EMBEDDED_NATIVE cues bypass
         // _activePrimaryCue tracking in SubtitleManager and must still be wiped on seek.
-        this._onPrimaryCue({ text: '', duration: 0 });
-        this._onSecondaryCue({ text: '', duration: 0 });
+        this._onPrimaryCue({ text: '', duration: 0, cues: [] });
+        this._onSecondaryCue({ text: '', duration: 0, cues: [] });
 
         // Clear ASS renderer canvas if active
         if (this._assRenderer && typeof this._assRenderer.clear === 'function') {
@@ -714,6 +753,7 @@ export default class SubtitleManager {
     clearActivePrimaryCue() {
         // Invalidate primary cue reference so subsequent ticks can re-render if needed
         this._activePrimaryCue = null;
+        this._activePrimaryCues = [];
         this._primaryActiveIndex = -1;
     }
 
@@ -724,6 +764,7 @@ export default class SubtitleManager {
     clearActiveSecondaryCue() {
         // Invalidate secondary cue reference
         this._activeSecondaryCue = null;
+        this._activeSecondaryCues = [];
         this._secondaryActiveIndex = -1;
     }
 
@@ -1374,6 +1415,12 @@ export default class SubtitleManager {
             return;
         }
 
+        const loadKey = slot === 'primary' ? '_primaryTextLoad' : '_secondaryTextLoad';
+        const load = {};
+        this[loadKey] = load;
+        const isCurrent = () => !this._isDestroyed && this[loadKey] === load &&
+            (slot === 'primary' ? this._primaryTrack : this._secondaryTrack) === track;
+
         try {
             // Build the subtitle URL — Jellyfin converts to VTT on the fly
             const url = MediaHelper.getSubtitleUrl(
@@ -1385,7 +1432,6 @@ export default class SubtitleManager {
                 'vtt'  // Request VTT format; server transcodes from any source format
             );
 
-            log.debug(`Fetching ${slot} subtitle (${track.Codec}): ${url}`);
 
             // ================================================================
             // Fetch the subtitle VTT text from server asynchronously
@@ -1402,30 +1448,29 @@ export default class SubtitleManager {
             // this slot has been changed during the fetch, abort immediately.
             // This prevents out-of-order responses from overwriting the correct cues.
             // ================================================================
-            if (this._isDestroyed) return;
-            if (slot === 'primary' && this._primaryTrack !== track) {
-                log.info(`[SubtitleManager] Aborting cue parse for ${slot}: track has changed`);
-                return;
-            }
-            if (slot === 'secondary' && this._secondaryTrack !== track) {
-                log.info(`[SubtitleManager] Aborting cue parse for ${slot}: track has changed`);
-                return;
-            }
+            if (!isCurrent()) return;
 
             const cues = SubtitleParser.parse(text);
 
             // ================================================================
             // Re-verify track validity after the CPU-heavy parsing step
             // ================================================================
-            if (this._isDestroyed) return;
-            if (slot === 'primary' && this._primaryTrack !== track) return;
-            if (slot === 'secondary' && this._secondaryTrack !== track) return;
+            if (!isCurrent()) return;
 
-            // Store parsed cues in the correct slot
+            // Store parsed cues in the correct slot and compute maximum cue duration
+            // for fast O(1)/O(log N) overlapping interval searches during playback
             if (slot === 'primary') {
                 this._primaryCues = cues;
+                this._primaryMaxDuration = this._computeMaxCueDuration(cues);
+                this._activePrimaryCue = null;
+                this._activePrimaryCues = [];
+                this._primaryActiveIndex = -1;
             } else {
                 this._secondaryCues = cues;
+                this._secondaryMaxDuration = this._computeMaxCueDuration(cues);
+                this._activeSecondaryCue = null;
+                this._activeSecondaryCues = [];
+                this._secondaryActiveIndex = -1;
             }
 
             log.info(`Parsed ${cues.length} ${slot} subtitle cues from "${track.DisplayTitle}"`);
@@ -1434,18 +1479,46 @@ export default class SubtitleManager {
             // Only log and clear if the track is still current for this slot.
             // If the track changed, we don't care about errors from the stale request.
             // ================================================================
-            const isCurrent = slot === 'primary' ? (this._primaryTrack === track) : (this._secondaryTrack === track);
-            if (!this._isDestroyed && isCurrent) {
+            if (isCurrent()) {
                 log.error(`Failed to fetch/parse ${slot} subtitle:`, err ? (err.name + ': ' + err.message + '\n' + err.stack) : err);
 
                 // Clear cues on failure
                 if (slot === 'primary') {
                     this._primaryCues = [];
+                    this._activePrimaryCue = null;
+                    this._activePrimaryCues = [];
+                    this._primaryActiveIndex = -1;
+                    this._primaryMaxDuration = 10;
                 } else {
                     this._secondaryCues = [];
+                    this._activeSecondaryCue = null;
+                    this._activeSecondaryCues = [];
+                    this._secondaryActiveIndex = -1;
+                    this._secondaryMaxDuration = 10;
                 }
             }
         }
+    }
+
+    /**
+     * Calculates the maximum duration across all cues in a track.
+     * Used by the interval search algorithm in _tickCues to bound backwards
+     * traversal without missing long signs or background cues.
+     *
+     * @param {Array<Object>} cues - Array of cue objects
+     * @returns {number} Maximum cue duration in seconds
+     * @private
+     */
+    _computeMaxCueDuration(cues) {
+        let max = 10;
+        if (!cues || cues.length === 0) return max;
+        for (let i = 0; i < cues.length; i++) {
+            const dur = cues[i].end - cues[i].start;
+            if (dur > max) {
+                max = dur;
+            }
+        }
+        return max;
     }
 
     // ========================================================================
@@ -1453,8 +1526,57 @@ export default class SubtitleManager {
     // ========================================================================
 
     /**
-     * Check if the active cue has changed for a given subtitle slot, and
+     * Filters out the dying tail of an older cue when a newer sequential cue
+     * in the same screen hemisphere overlaps it by less than 1 second.
+     * Prevents brief two-line stacking flicker ("ghosting") caused by slight
+     * timing bleed between consecutive dialogue lines, while preserving:
+     * - Cross-hemisphere overlaps (e.g. top sign + bottom dialogue)
+     * - Short nested cues whose end time falls within an ongoing cue
+     * - True concurrent dialogue with >= 1.0s of overlap
+     *
+     * @param {Array<Object>} activeCues - Chronologically sorted active cues
+     * @returns {Array<Object>} Filtered active cues
+     * @private
+     */
+    _filterBriefTailOverlaps(activeCues) {
+        // Minimum overlap duration (seconds) required to stack same-position cues
+        const MIN_READABLE_OVERLAP_SEC = 1.0;
+
+        if (!activeCues || activeCues.length <= 1) {
+            return activeCues;
+        }
+
+        // Evaluate each older cue against subsequent newer cues
+        return activeCues.filter((older, i) => {
+            const olderPos = older.position || 'bottom';
+
+            for (let j = i + 1; j < activeCues.length; j++) {
+                const newer = activeCues[j];
+                const newerPos = newer.position || 'bottom';
+
+                // Cross-hemisphere cues (top vs bottom) render in separate overlays
+                // and never cause layout shifts, so keep both
+                if (olderPos !== newerPos) {
+                    continue;
+                }
+
+                // Only trim when the newer cue outlives the older cue (handoff);
+                // short nested cues (newer.end <= older.end) keep both visible
+                if (newer.end > older.end && (older.end - newer.start) < MIN_READABLE_OVERLAP_SEC) {
+                    return false;
+                }
+            }
+
+            return true;
+        });
+    }
+
+    /**
+     * Check if active cues have changed for a given subtitle slot, and
      * fire the appropriate callback if so.
+     *
+     * Supports simultaneous overlapping cues (e.g. concurrent dialogue and signs,
+     * multiple speakers) without skipping or dropping intermediate cues.
      *
      * @param {number} currentTimeSeconds - Current playback position
      * @param {'primary'|'secondary'} slot - Which subtitle slot to tick
@@ -1464,116 +1586,159 @@ export default class SubtitleManager {
         const cues = slot === 'primary' ? this._primaryCues : this._secondaryCues;
         const offset = slot === 'primary' ? this._primaryOffset : this._secondaryOffset;
         const callback = slot === 'primary' ? this._onPrimaryCue : this._onSecondaryCue;
+        const maxDuration = slot === 'primary' ? this._primaryMaxDuration : this._secondaryMaxDuration;
+
+        if (!cues || cues.length === 0) {
+            return;
+        }
 
         // Apply the user's timing offset
         const adjustedTime = currentTimeSeconds - offset;
 
         // =====================================================================
-        // Optimized Stateful Search & Binary Search Fallback:
-        // For sequential playback, we first probe the current cached index (O(1)),
-        // followed immediately by the subsequent cue.
+        // Optimized Stateful Interval Search:
+        // Cues are sorted by start time. To capture ALL overlapping cues at adjustedTime,
+        // we first identify the latest cue index whose start time <= adjustedTime (upperBound).
         //
-        // When seeking, scrubbing, or jumping non-contiguously, sequential caching
-        // misses. Rather than doing a linear scan or leaving the index stuck,
-        // we execute a binary search across the sorted cues array (O(log N)).
-        // This guarantees instant, exact cue synchronization across all seek
-        // scenarios without index sticking or artificial delay.
+        // In sequential playback, we probe forward or backward from the cached index (O(1)).
+        // On seek or rapid scrubbing, we fall back to binary search (O(log N)).
         // =====================================================================
-        let currentIndex = slot === 'primary' ? this._primaryActiveIndex : this._secondaryActiveIndex;
-        let activeCue = null;
+        const currentIndex = slot === 'primary' ? this._primaryActiveIndex : this._secondaryActiveIndex;
+        let upperBound = -1;
 
-        // 1. Fast O(1) probe: Check if the current cached cue is still valid
+        // 1. Fast O(1) sequential forward progression
         if (currentIndex >= 0 && currentIndex < cues.length) {
-            const cue = cues[currentIndex];
-            if (adjustedTime >= cue.start && adjustedTime <= cue.end) {
-                activeCue = cue;
-            } else if (adjustedTime > cue.end && currentIndex + 1 < cues.length) {
-                // 2. Sequential forward progression: Check the very next cue
-                const nextCue = cues[currentIndex + 1];
-                if (adjustedTime >= nextCue.start && adjustedTime <= nextCue.end) {
-                    activeCue = nextCue;
-                    currentIndex++;
+            if (cues[currentIndex].start <= adjustedTime) {
+                upperBound = currentIndex;
+                while (upperBound + 1 < cues.length && cues[upperBound + 1].start <= adjustedTime) {
+                    upperBound++;
+                }
+            } else if (currentIndex > 0 && cues[currentIndex - 1].start <= adjustedTime) {
+                // Minor seek-back or paused clock jitter
+                upperBound = currentIndex - 1;
+                while (upperBound > 0 && cues[upperBound].start > adjustedTime) {
+                    upperBound--;
                 }
             }
         }
 
-        // 3. Fallback: Binary search if sequential probe misses (seek, skip, or dialogue gap)
-        if (!activeCue) {
+        // 2. Binary search fallback on seek / non-contiguous jump
+        if (upperBound === -1) {
             let low = 0;
             let high = cues.length - 1;
-            currentIndex = -1;
-
             while (low <= high) {
                 const mid = (low + high) >> 1;
-                const midCue = cues[mid];
-
-                if (adjustedTime >= midCue.start && adjustedTime <= midCue.end) {
-                    activeCue = midCue;
-                    currentIndex = mid;
-                    break;
-                } else if (adjustedTime < midCue.start) {
+                if (cues[mid].start <= adjustedTime) {
+                    upperBound = mid;
+                    low = mid + 1; // Seek further right to find latest start time <= adjustedTime
+                } else {
                     high = mid - 1;
-                } else {
-                    low = mid + 1;
                 }
             }
         }
 
-        // Synchronize cached index for next tick
+        // 3. Interval collection:
+        // A cue is active at adjustedTime iff: cue.start <= adjustedTime <= cue.end.
+        // Because cues are sorted by start time:
+        // - No cue after upperBound can have cue.start <= adjustedTime.
+        // - Any active cue must have cue.start >= adjustedTime - maxDuration.
+        // We scan backwards from upperBound, breaking immediately once start < minStart.
+        let activeCues = [];
+        if (upperBound >= 0) {
+            const minStart = adjustedTime - maxDuration;
+            for (let i = upperBound; i >= 0; i--) {
+                const cue = cues[i];
+                if (cue.start < minStart) {
+                    break; // Cues prior to this cannot reach adjustedTime
+                }
+                if (adjustedTime <= cue.end) {
+                    activeCues.push(cue);
+                }
+            }
+            // Reverse so active cues appear in authored timeline order
+            activeCues.reverse();
+        }
+
+        // Cache search index for the subsequent tick
         if (slot === 'primary') {
-            this._primaryActiveIndex = currentIndex;
+            this._primaryActiveIndex = upperBound;
         } else {
-            this._secondaryActiveIndex = currentIndex;
+            this._secondaryActiveIndex = upperBound;
         }
 
-        // Determine the current "active cue" reference for this slot
-        const currentActive = slot === 'primary' ? this._activePrimaryCue : this._activeSecondaryCue;
-
-        if (activeCue) {
-            // Only emit if the cue actually changed (avoid redundant DOM repaints)
-            if (currentActive !== activeCue) {
-                if (slot === 'primary') {
-                    this._activePrimaryCue = activeCue;
+        // Check user preference for overlapping cues (defaults to true)
+        const allowOverlapping = PlayerSettings.get('subtitleOverlappingCues') !== false;
+        if (activeCues.length > 1) {
+            if (!allowOverlapping) {
+                // When disabled, replicate legacy single active cue presentation:
+                // if an already active cue is still in progress, maintain it until its end time
+                const currentCue = slot === 'primary' ? this._activePrimaryCue : this._activeSecondaryCue;
+                if (currentCue && activeCues.includes(currentCue)) {
+                    activeCues = [currentCue];
                 } else {
-                    this._activeSecondaryCue = activeCue;
+                    // Otherwise present only the first matching cue
+                    activeCues = [activeCues[0]];
                 }
-
-                callback({
-                    text: activeCue.text,
-                    duration: (activeCue.end - activeCue.start) * 1000,
-                    // ─────────────────────────────────────────────────────────
-                    // Absolute cue end position expressed in ticks (100ns units).
-                    // PlayerPage uses this to schedule subtitle clearing without
-                    // relying on video.currentTime, which may be stale right after
-                    // a seek on WebOS (hardware seek completes asynchronously).
-                    // 
-                    // We add the user's subtitle offset back in because the cue's
-                    // raw end time is in subtitle-space (adjusted), but PlayerPage
-                    // compares against the raw video position from getCurrentPositionTicks().
-                    // Failing to add the offset back would cause premature clearing
-                    // whenever the user has set a non-zero subtitle delay.
-                    // ─────────────────────────────────────────────────────────
-                    endTicks: Math.round((activeCue.end + offset) * 10000000)
-                });
-            }
-        } else {
-            // No active cue — clear the display if something was showing
-            if (currentActive !== null) {
-                if (slot === 'primary') {
-                    this._activePrimaryCue = null;
-                } else {
-                    this._activeSecondaryCue = null;
-                }
-
-                callback({ text: '' });
-            }
-            
-            // Cleanly invalidate cached index during silence so subsequent seeks
-            // or dialogue transitions always query the timeline freshly.
-            if (slot === 'primary') {
-                this._primaryActiveIndex = -1;
             } else {
-                this._secondaryActiveIndex = -1;
+                // Suppress brief (< 1s) same-hemisphere tail overlaps to prevent
+                // two-line stacking flicker on sequential cues with slight timing bleed
+                activeCues = this._filterBriefTailOverlaps(activeCues);
+            }
+        }
+
+        // Retrieve existing active cues for change detection
+        const currentActive = slot === 'primary' ? this._activePrimaryCues : this._activeSecondaryCues;
+
+        // Check if the set of active cues actually changed (to prevent redundant DOM layout reflows)
+        let changed = currentActive.length !== activeCues.length;
+        if (!changed) {
+            for (let i = 0; i < activeCues.length; i++) {
+                if (activeCues[i] !== currentActive[i]) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        if (changed) {
+            if (slot === 'primary') {
+                this._activePrimaryCues = activeCues;
+                this._activePrimaryCue = activeCues[0] || null;
+            } else {
+                this._activeSecondaryCues = activeCues;
+                this._activeSecondaryCue = activeCues[0] || null;
+            }
+
+            if (activeCues.length > 0) {
+                // Find maximum end time across all active cues for sync timer clearing
+                let maxEnd = activeCues[0].end;
+                let maxDurationSec = activeCues[0].end - activeCues[0].start;
+                for (let i = 1; i < activeCues.length; i++) {
+                    if (activeCues[i].end > maxEnd) {
+                        maxEnd = activeCues[i].end;
+                    }
+                    const dur = activeCues[i].end - activeCues[i].start;
+                    if (dur > maxDurationSec) {
+                        maxDurationSec = dur;
+                    }
+                }
+
+                // Dispatch active cues array along with joined text for backwards compatibility
+                callback({
+                    text: activeCues.map(c => c.text).join('<br>'),
+                    cues: activeCues,
+                    duration: maxDurationSec * 1000,
+                    // Absolute cue end position in video ticks (100ns units)
+                    endTicks: Math.round((maxEnd + offset) * 10000000)
+                });
+            } else {
+                // Silence / no active cues — clear screen overlays
+                callback({
+                    text: '',
+                    cues: [],
+                    duration: 0,
+                    endTicks: null
+                });
             }
         }
     }
@@ -1587,14 +1752,17 @@ export default class SubtitleManager {
      * @private
      */
     _clearPrimary() {
+        this._nativePrimaryLoad = null;
         const wasActive = this._primaryTrack !== null;
 
         this._primaryTrack = null;
         this._primaryDelivery = DeliveryMethod.NONE;
         this._primaryCues = [];
         this._activePrimaryCue = null;
+        this._activePrimaryCues = [];
         this._primaryActiveIndex = -1;
         this._primaryOffset = 0;
+        this._primaryMaxDuration = 10;
 
         // Invalidate any in-flight PGS download by bumping the load token.
         // _loadPGSTrack captures myToken at entry and checks isStale() after
@@ -1612,7 +1780,7 @@ export default class SubtitleManager {
 
         // Clear the display if something was showing
         if (wasActive) {
-            this._onPrimaryCue({ text: '' });
+            this._onPrimaryCue({ text: '', cues: [] });
         }
         
         // Soft-reset ASS if it was active — this stops the clock and drops the
@@ -1641,12 +1809,14 @@ export default class SubtitleManager {
         this._secondaryDelivery = DeliveryMethod.NONE;
         this._secondaryCues = [];
         this._activeSecondaryCue = null;
+        this._activeSecondaryCues = [];
         this._secondaryActiveIndex = -1;
         this._secondaryOffset = 0;
+        this._secondaryMaxDuration = 10;
 
         // Clear the display if something was showing
         if (wasActive) {
-            this._onSecondaryCue({ text: '' });
+            this._onSecondaryCue({ text: '', cues: [] });
         }
     }
 }

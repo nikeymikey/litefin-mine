@@ -319,11 +319,12 @@
                     'paper': { accent: '#6b6ede', bg: '#f2ead9', text: '#332a1f', textSec: '#5d5245' },
                     'nocturne': { accent: '#6b6ede', bg: '#0c0e13', text: '#f6f2ea', textSec: 'rgba(230, 224, 210, 0.76)' },
                     'abyss': { accent: '#6b6ede', bg: '#06111c', text: '#eff7f6', textSec: 'rgba(218, 240, 238, 0.74)' },
-                    'cyberpunk': { accent: '#6b6ede', bg: '#0a0713', text: '#f2f4ff', textSec: 'rgba(228, 222, 245, 0.76)' }
+                    'cyberpunk': { accent: '#6b6ede', bg: '#0a0713', text: '#f2f4ff', textSec: 'rgba(228, 222, 245, 0.76)' },
+                    'mikeytv': { accent: '#ff2fa8', bg: '#120a2e', text: '#ffffff', textSec: 'rgba(232, 226, 255, 0.78)' }
                 };
 
                 // Fall back to ambient if savedTheme is not found in the dictionary
-                var currentTheme = themes[savedTheme] || themes['ambient'];
+                var currentTheme = themes[savedTheme] || themes['mikeytv'];
                 
                 // Read user's custom accent color from local storage
                 var savedThemeColor = localStorage.getItem('litefin:themeColor');
@@ -383,6 +384,28 @@
         .splash-content.fade-out {
             opacity: 0;
             pointer-events: none;
+        }
+
+        /*
+         * ====================================================================
+         * SPLASH SPINNER COMPOSITOR TEARDOWN
+         * ====================================================================
+         * Shut down infinite GPU rotation and scaling animations the instant
+         * splash dismissal begins so the fading overlay releases spinner tile
+         * and animation layers before first home-screen interaction.
+         * ====================================================================
+         */
+        #app-splash.splash-content.fade-out .loading-spinner {
+            opacity: 0 !important;
+            transition: none !important;
+        }
+
+        #app-splash.splash-content.fade-out *,
+        #app-splash.splash-content.fade-out *::before,
+        #app-splash.splash-content.fade-out *::after {
+            animation: none !important;
+            -webkit-animation: none !important;
+            will-change: auto !important;
         }
 
         .page-loading {

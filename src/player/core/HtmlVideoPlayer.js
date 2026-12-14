@@ -470,7 +470,7 @@ export class HtmlVideoPlayer {
 
         // Prefer HLS.js on most platforms for better control
         // But use native on Tizen where HLS.js might face strict CORS/CSP issues with Blob URLs
-        const isTizen = /Tizen/.test(navigator.userAgent);
+        const isTizen = platformInfo.isTizen;
         
         if (isTizen && hasNativeHls) {
             log.info('Preferring native HLS playback (Tizen detected)');
@@ -2211,10 +2211,9 @@ export class HtmlVideoPlayer {
         if (userAgent.includes('firefox')) return false;
         
         // Tizen logic: Requires 5.5+, but reportedly broken on Tizen 8
-        const tizenMatch = userAgent.match(/tizen (\d+\.\d+)/);
-        if (tizenMatch) {
-            const version = parseFloat(tizenMatch[1]);
-            if (version < 5.5 || version >= 8) return false;
+        if (platformInfo.isTizen) {
+            const version = platformInfo.tizenVersion;
+            if (version !== null && (version < 5.5 || version >= 8)) return false;
         }
         
         return true;
@@ -2838,20 +2837,6 @@ export class HtmlVideoPlayer {
     /** @private */
     _startStallCheck() {
         this._clearStallCheck();
-        
-        // Immediate check if navigator is already explicitly offline
-        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-            log.warn('Playback stalled while navigator is offline — emitting network error early');
-            this.onEvent({
-                type: 'error',
-                data: {
-                    code: 2,
-                    message: 'MEDIA_ERR_NETWORK: Playback stalled while offline',
-                    isNetworkError: true
-                }
-            });
-            return;
-        }
 
         // If we stay in waiting/stalled for too long on Tizen, try to kick it
         const video = this._videoElement;
@@ -2865,19 +2850,6 @@ export class HtmlVideoPlayer {
                     return;
                 }
                 log.warn('Playback still stalled after 3.5s - attempting recovery kick');
-                
-                // If navigator turned offline during stall, fire network error immediately
-                if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-                    this.onEvent({
-                        type: 'error',
-                        data: {
-                            code: 2,
-                            message: 'MEDIA_ERR_NETWORK: Playback stalled while offline',
-                            isNetworkError: true
-                        }
-                    });
-                    return;
-                }
 
                 try {
                     // Small jump to trigger buffer re-evaluation. The webOS media

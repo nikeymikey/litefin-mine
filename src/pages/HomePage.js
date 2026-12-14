@@ -32,7 +32,7 @@ import '../styles/home.css';
 import '../styles/hero-carousel.css';
 
 import Page from './Page.js';
-import { api } from '../api/index.js';
+import { api, auth } from '../api/index.js';
 import { VirtualCardRow } from '../components/VirtualCardRow.js';
 import { state } from '../core/StateManager.js';
 import { router } from '../core/Router.js';
@@ -40,6 +40,8 @@ import { eventBus } from '../core/EventBus.js';
 import { focusManager } from '../ui/FocusManager.js';
 import { layoutManager } from '../ui/LayoutManager.js';
 import { scrollController } from '../ui/ScrollController.js';
+import { idleGate } from '../utils/IdleGate.js';
+import { markPerfOperation } from '../utils/PerfMarker.js';
 import { lazyLoader } from '../utils/LazyLoader.js';
 import { storage } from '../utils/StorageService.js';
 import { logger } from '../utils/Logger.js';
@@ -52,8 +54,34 @@ import { homeLayoutManager } from '../utils/HomeLayoutManager.js';
 import { pluginManager } from '../plugins/PluginManager.js';
 import HeroCarousel from '../ui/HeroCarousel.js';
 import { getSeriesLastWatchedDates } from '../utils/NextUpActivity.js';
-import { fireHomeRowPrefetch, consumeHomeRowPrefetch } from '../utils/HomeRowPrefetch.js';
+import { fireHomeRowPrefetch, consumeHomeRowPrefetch, shouldMergeResumeNextUp } from '../utils/HomeRowPrefetch.js';
 import { PlayerSettings } from '../utils/PlayerSettings.js';
+// -----------------------------------------------------------------------------
+// Recommendation Engine & Taste Profiling (Because You Watched / Similar)
+// -----------------------------------------------------------------------------
+import {
+    createBecauseWatchedLoader,
+    createSerialQueue,
+    isRecommendationRowId,
+    BYW_ROW_ID_PREFIX,
+    clampRowCount,
+    RECO_ROW_ID_PREFIX
+} from '../utils/BecauseYouWatched.js';
+import {
+    createTasteProfileProvider,
+    createTasteRowLoader,
+    TASTE_KINDS,
+    TASTE_PREF_KEYS,
+    TASTE_HEADER_KEYS,
+    TASTE_TITLE_KEYS
+} from '../utils/TasteRecommendations.js';
+
+// -----------------------------------------------------------------------------
+// Home Screen Sections Server Plugin Integration
+// -----------------------------------------------------------------------------
+import { saveSectionList, isHomeScreenSectionsEnabled } from '../utils/HomeScreenSections.js';
+import { createAppHomeScreenSectionsProvider, isSeerrAvailable } from '../utils/HomeScreenSectionsRuntime.js';
+import { isHssPseudoId } from '../utils/HomeScreenSectionsMapper.js';
 
 const log = logger.create('HomePage');
 
@@ -76,24 +104,61 @@ const IMAGE_PREWARM_PER_ROW = 10;
 const PAGE_CACHE_TTL = 24 * 60 * 60 * 1000;
 
 /**
+ * Whether two row item lists would render the same cards (ids, order and the
+ * user data that cards show: progress, played, favourite, unplayed count).
+ * @param {Array} a
+ * @param {Array} b
+ * @returns {boolean}
+ */
+function sameRowItems(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        const x = a[i] || {};
+        const y = b[i] || {};
+        if (x.Id !== y.Id) return false;
+        const ux = x.UserData || {};
+        const uy = y.UserData || {};
+        if (
+            ux.PlaybackPositionTicks !== uy.PlaybackPositionTicks ||
+            ux.Played !== uy.Played ||
+            ux.IsFavorite !== uy.IsFavorite ||
+            ux.UnplayedItemCount !== uy.UnplayedItemCount
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
  * Number of initial rows to load eagerly on first render before deferring the rest
  * to scroll/idle. Sliced directly from descriptors in the user's custom layout order.
  * 3 rows covers the immediately visible viewport on a 1080p/4K TV without over-fetching.
  */
-const EAGER_ROW_COUNT = 3;
+const EAGER_ROW_COUNT = 6;
+
+/**
+ * Maximum total rows to mount eagerly when additional rows have pre-fetched
+ * or cached items in memory (e.g. /Litefin/Items/Latest rows), preventing
+ * post-splash scroll hitches while keeping huge multi-library instances bounded.
+ */
+const EAGER_PREFETCH_CAP = 10;
 
 /**
  * Number of deferred rows to fetch per lazy-load batch.
  *
- * DEFERRED_BATCH_SIZE (1) applies to explicit user requests (D-pad boundary
- * trigger) so the focus lands on the very first new row without waiting for
- * extra work. DEFERRED_BATCH_SIZE_BACKGROUND (2) applies to background
- * prefetch while no scroll animation/render is in flight — fetching two rows
- * ahead keeps the queue permanently ahead of the user's D-pad navigation,
- * so a boundary keypress almost always finds its row already fetched.
+ * DEFERRED_BATCH_SIZE (2) applies to explicit user requests (D-pad boundary trigger)
+ * so pressing Down mounts a comfortable buffer of rows instead of hitting a dead stop
+ * on every single row. DEFERRED_BATCH_SIZE_BACKGROUND (2) applies to background prefetch.
  */
-const DEFERRED_BATCH_SIZE = 1;
+const DEFERRED_BATCH_SIZE = 2;
 const DEFERRED_BATCH_SIZE_BACKGROUND = 2;
+
+/**
+ * Minimum real-time gap (ms) between two deferred batch renders.
+ * Spaced by 150ms to yield to the compositor between DOM mount operations.
+ */
+const DEFERRED_BATCH_MIN_SPACING_MS = 150;
 
 /**
  * Card width definitions (matching home.css) — used by VirtualCardRow internally.
@@ -141,6 +206,16 @@ class HomePage extends Page {
          * @type {Map<string, Object>}
          */
         this._rowRegistry = new Map();
+
+        /**
+         * Rows configured in the Home Screen Sections server plugin, loaded once
+         * per pipeline run (or restored from the page cache).
+         * @type {Array<Object>}
+         */
+        this._hssSections = [];
+
+        /** @type {Object|null} Lazily created Home Screen Sections provider */
+        this._hssProvider = null;
 
         /**
          * Count of rows that have been fully rendered (data loaded + DOM updated).
@@ -197,6 +272,39 @@ class HomePage extends Page {
         this._isDeferredLoading = false;
 
         /**
+         * Flag set when user presses Down at the bottom boundary.
+         * Ensures that even if a deferred batch was already in-flight, focus
+         * smoothly transfers into the first newly rendered row as soon as it mounts.
+         * @type {boolean}
+         */
+        this._autoFocusOnLoad = false;
+
+        /**
+         * Timer handle for scheduling asynchronous background network prefetching
+         * of subsequent deferred row items ahead of time.
+         * @type {number|null}
+         */
+        this._networkPrefetchTimer = null;
+
+        /**
+         * Individual stagger timer handles for in-flight background network fetches.
+         * @type {number[]}
+         */
+        this._networkPrefetchStaggerTimers = [];
+
+        /**
+         * Timer handle for prompt cache serialization on small eager-only home layouts.
+         * @type {number|null}
+         */
+        this._eagerCacheTimer = null;
+
+        /**
+         * Guard ensuring only one single-shot scroll:finished listener is active.
+         * @type {boolean}
+         */
+        this._pendingScrollFinishedBatch = false;
+
+        /**
          * IntersectionObserver watching the #home-rows-sentinel element.
          * Fires _loadNextDeferredBatch() as the user scrolls near the bottom.
          * @type {IntersectionObserver|null}
@@ -204,11 +312,39 @@ class HomePage extends Page {
         this._homeSentinelObserver = null;
 
         /**
-         * setTimeout handle for the post-initial idle prefetch.
+         * idleGate task id for deferred row prefetching.
+         * Cleared on destroy to prevent execution on an unmounted page.
+         * @type {number|null}
+         */
+        this._homeIdlePrefetchTask = null;
+
+        /**
+         * Fallback timer handle for the post-initial idle prefetch.
          * Cleared on destroy to prevent callbacks on a dead page instance.
          * @type {number|null}
          */
         this._homeIdlePrefetchTimer = null;
+
+        /**
+         * idleGate task id for the deferred-batch cache refresh (scroll prewarm
+         * + page cache serialization). Deduplicated: only one task is ever queued.
+         * @type {number|null}
+         */
+        this._deferredCacheTask = null;
+
+        /**
+         * idleGate task ids for per-row post-mount ImageCache pre-warming.
+         * Cancelled on destroy so unmounted navigation clears queued tasks.
+         * @type {number[]}
+         */
+        this._rowPrewarmTasks = [];
+
+        /**
+         * Timestamp of the last completed deferred batch render.
+         * Used to enforce a minimum real-time gap between background batches.
+         * @type {number}
+         */
+        this._lastDeferredBatchAt = 0;
 
         /**
          * Callback stored by _tryInitializeFocus() when a target row renders.
@@ -218,6 +354,12 @@ class HomePage extends Page {
          * @type {Function|null}
          */
         this._pendingFocusRestore = null;
+
+        // Serializes row DOM builds across macrotask ticks when batch-mounting
+        // pre-fetched or cached rows so multiple VirtualCardRow mounts never clump.
+        this._rowRenderQueue = Promise.resolve();
+        this._rowRenderGateActive = false;
+        this._hasRenderedRowInTurn = false;
 
         // Mark as async page for Navigation State so scroll/focus restoration is deferred
         this._isAsyncPage = true;
@@ -229,7 +371,7 @@ class HomePage extends Page {
          * @type {Function|null}
          */
         this._onTrapPopped = () => {
-            if (!this._isMounted) return;
+            if (!this._isMounted || this._suspended) return;
 
             // First priority: run deferred focus restoration if it was blocked during page load
             if (typeof this._pendingFocusRestore === 'function') {
@@ -284,8 +426,225 @@ class HomePage extends Page {
         this._startRenderPipeline();
     }
 
+    /**
+     * Home stays alive behind sub-pages (details, library, ...) so Back is instant.
+     * Follows the Home cache preference: with caching off, Back rebuilds fresh.
+     * @returns {boolean}
+     */
+    canKeepAlive(destPath = '') {
+        if (!this._isMounted || storage.getItem('pref:homeScreenCache') === 'false') return false;
+        if (destPath.indexOf('/player') === 0) {
+            // Through playback only where a hidden page costs nothing to keep
+            // (content-visibility: no style, layout, paint or layers while hidden)
+            // and never in Low VRAM mode.
+            const cheapToHide =
+                typeof CSS !== 'undefined' &&
+                typeof CSS.supports === 'function' &&
+                CSS.supports('content-visibility', 'hidden');
+            return cheapToHide && document.documentElement.getAttribute('data-low-vram') !== 'true';
+        }
+        return true;
+    }
+
+    /**
+     * True when a kept-alive Home is still fresh enough to show again
+     * (same rule as the page cache it replaces).
+     * @returns {boolean}
+     */
+    isKeepAliveFresh() {
+        return !!this._suspendedAt && Date.now() - this._suspendedAt < PAGE_CACHE_TTL;
+    }
+
+    onSuspend() {
+        // Free HTTP slots for the next page, like onDestroyed does, and start no
+        // background work while hidden (playback needs the network and the CPU)
+        imageCache.cancel();
+        if (this._hero) this._hero._stopAutoScroll();
+        this._cancelBackgroundWork();
+        if (this._rowRegistry && this._rowRegistry.size > 0) {
+            try {
+                this._cacheHomeState();
+            } catch (err) {
+                log.warn('Failed to cache home state on suspend:', err);
+            }
+        }
+
+        // Other pages mark Home out of date by deleting or replacing its page cache
+        // (playback stop, played/favourite changes in Details, library scans). Watch
+        // for that while hidden; with no cache to watch, refresh on return anyway.
+        this._staleWhileHidden = !state.get('home:pageCache');
+        this._onHiddenCacheChange = () => {
+            this._staleWhileHidden = true;
+        };
+        state.subscribe('home:pageCache', this._onHiddenCacheChange);
+        this._onHiddenPlaybackStop = () => {
+            this._staleWhileHidden = true;
+        };
+        eventBus.on('player:stopped', this._onHiddenPlaybackStop);
+    }
+
+    onResume() {
+        this._stopWatchingWhileHidden();
+        if (this._staleWhileHidden) {
+            this._staleWhileHidden = false;
+            // Show the page at once, then bring changed rows up to date in place
+            this._softRefreshRows().catch((err) => log.warn('Home refresh after return failed', err));
+        }
+    }
+
+    /** @private */
+    _stopWatchingWhileHidden() {
+        if (this._onHiddenCacheChange) {
+            state.unsubscribe('home:pageCache', this._onHiddenCacheChange);
+            this._onHiddenCacheChange = null;
+        }
+        if (this._onHiddenPlaybackStop) {
+            eventBus.off('player:stopped', this._onHiddenPlaybackStop);
+            this._onHiddenPlaybackStop = null;
+        }
+    }
+
+    /**
+     * Re-fetch the rendered rows and re-render only the rows whose content changed
+     * (items, order, progress, played/favourite state). Used when a kept Home comes
+     * back after playback or after changes made elsewhere: the page appears at once
+     * with its focus and scroll, and changed rows update in place a moment later.
+     * @private
+     */
+    async _softRefreshRows() {
+        if (this._softRefreshing) return;
+        this._softRefreshing = true;
+        try {
+            const descriptors = this._getRowDescriptors();
+            const byId = new Map(descriptors.map((d) => [d.id, d]));
+            const rowIds = Array.from(this._rowRegistry.keys());
+            for (const id of rowIds) {
+                const desc = byId.get(id);
+                const entry = this._rowRegistry.get(id);
+                if (!desc || !entry) continue;
+                let items;
+                try {
+                    items = await desc.fetchFn();
+                } catch (err) {
+                    log.warn(`Refresh of row "${id}" failed`, err);
+                    continue;
+                }
+                if (!this._isMounted || this._suspended) return;
+                const current = this._rowRegistry.get(id);
+                if (!current || sameRowItems(current.virtualRow.items, items || [])) continue;
+                this._replaceRow(desc, current, items || []);
+            }
+            this._savePageCache();
+        } finally {
+            this._softRefreshing = false;
+        }
+    }
+
+    /**
+     * Swap a rendered row's content, keeping focus on the same item (or the nearest
+     * card when that item left the row). An empty result removes the row.
+     * @private
+     */
+    _replaceRow(desc, entry, items) {
+        const sectionName = `home-row-${desc.id}`;
+        const focused = focusManager.getFocused();
+        const hadFocus = !!(focused && entry.sectionEl.contains(focused));
+        const focusedId = hadFocus ? focused.dataset.itemId : null;
+        const focusedIdx = hadFocus ? parseInt(focused.dataset.virtualIndex, 10) || 0 : -1;
+        const container = this.$('#home-rows');
+
+        this._rowRegistry.delete(desc.id);
+        this._virtualRows = this._virtualRows.filter((v) => v !== entry.virtualRow);
+
+        if (!items.length) {
+            const prev = entry.sectionEl.previousElementSibling;
+            const next = entry.sectionEl.nextElementSibling;
+            focusManager.unregister(sectionName);
+            entry.sectionEl.remove();
+            for (const neighbour of [prev, next]) {
+                if (neighbour && neighbour.dataset && neighbour.dataset.rowId && container) {
+                    this._relinkAdjacentSections(container, neighbour, neighbour.dataset.rowId);
+                }
+            }
+            if (hadFocus) {
+                const target =
+                    (next && next.dataset && next.dataset.rowId) || (prev && prev.dataset && prev.dataset.rowId);
+                if (target) focusManager.setActiveSection(`home-row-${target}`, true);
+            }
+            return;
+        }
+
+        this._renderRow(desc, items);
+        const fresh = this._rowRegistry.get(desc.id);
+        if (hadFocus && fresh) {
+            let idx = focusedId ? items.findIndex((it) => it && it.Id === focusedId) : -1;
+            if (idx < 0) idx = Math.max(0, Math.min(focusedIdx, items.length - 1));
+            const node = fresh.virtualRow.focusByIndex(idx);
+            if (node) focusManager.focusElement(node, { instantScroll: true });
+        }
+    }
+
+    /**
+     * Cancel idle prefetch, image pre-warm, cache and network prefetch timers.
+     * @private
+     */
+    _cancelBackgroundWork() {
+        if (this._homeIdlePrefetchTask) {
+            idleGate.cancel(this._homeIdlePrefetchTask);
+            this._homeIdlePrefetchTask = null;
+        }
+        if (this._homeIdlePrefetchTimer) {
+            clearTimeout(this._homeIdlePrefetchTimer);
+            this._homeIdlePrefetchTimer = null;
+        }
+        if (this._eagerCacheTimer) {
+            clearTimeout(this._eagerCacheTimer);
+            this._eagerCacheTimer = null;
+        }
+        if (this._deferredCacheTask) {
+            idleGate.cancel(this._deferredCacheTask);
+            this._deferredCacheTask = null;
+        }
+        if (this._rowPrewarmTasks && this._rowPrewarmTasks.length > 0) {
+            for (let i = 0; i < this._rowPrewarmTasks.length; i++) {
+                idleGate.cancel(this._rowPrewarmTasks[i]);
+            }
+            this._rowPrewarmTasks = [];
+        }
+        if (this._networkPrefetchTimer) {
+            clearTimeout(this._networkPrefetchTimer);
+            this._networkPrefetchTimer = null;
+        }
+        if (this._networkPrefetchStaggerTimers && this._networkPrefetchStaggerTimers.length > 0) {
+            for (let i = 0; i < this._networkPrefetchStaggerTimers.length; i++) {
+                clearTimeout(this._networkPrefetchStaggerTimers[i]);
+            }
+            this._networkPrefetchStaggerTimers = [];
+        }
+    }
+
+    /**
+     * Preserves homepage state immediately before component destruction
+     * so navigating away (/home -> /library) guarantees cached state.
+     */
+    onBeforeDestroy() {
+        // Ensure homepage state is preserved for instant back-navigation even
+        // if user navigates away before the deferred idle cache task executes.
+        // Save before child components and hero carousel are torn down.
+        if (!this._wasPageCached && this._rowRegistry && this._rowRegistry.size > 0) {
+            try {
+                this._cacheHomeState();
+            } catch (err) {
+                log.warn('Failed to cache home state during onBeforeDestroy:', err);
+            }
+        }
+    }
+
     onDestroyed() {
         this._isMounted = false;
+        // Disarm any pending row-render stagger gate left open during navigation
+        this._rowRenderGateActive = false;
+        this._hasRenderedRowInTurn = false;
 
         /*
          * CRITICAL: Cancel all pending background image preloads immediately.
@@ -300,6 +659,17 @@ class HomePage extends Page {
          */
         imageCache.cancel();
 
+        // Ensure homepage state is preserved for instant back-navigation even
+        // if user navigates away before the deferred idle cache task executes.
+        // Save before hero destruction so active hero items and metadata are captured.
+        if (!this._wasPageCached && this._rowRegistry && this._rowRegistry.size > 0) {
+            try {
+                this._cacheHomeState();
+            } catch (err) {
+                log.warn('Failed to cache home state during onDestroyed:', err);
+            }
+        }
+
         if (this._hero) {
             this._hero.destroy();
             this._hero = null;
@@ -310,16 +680,18 @@ class HomePage extends Page {
             this._homeSentinelObserver.disconnect();
             this._homeSentinelObserver = null;
         }
-        if (this._homeIdlePrefetchTimer) {
-            clearTimeout(this._homeIdlePrefetchTimer);
-            this._homeIdlePrefetchTimer = null;
-        }
+        this._cancelBackgroundWork();
+        this._stopWatchingWhileHidden();
 
         // Clean up modal trap popped listener
         if (this._onTrapPopped) {
             eventBus.off('focus:trapPopped', this._onTrapPopped);
             this._onTrapPopped = null;
         }
+
+        this._pendingScrollFinishedBatch = false;
+        this._autoFocusOnLoad = false;
+        this._setSentinelLoading(false);
     }
 
     /**
@@ -429,7 +801,7 @@ class HomePage extends Page {
         }
 
         // ── Priority 1: Continue Watching & Next Up ──────────────────────────
-        const mergeResumeNextUp = storage.getItem('pref:mergeResumeNextUp') === 'true';
+        const mergeResumeNextUp = shouldMergeResumeNextUp();
 
         // ── Priority 1: Trending / Em Alta (Movies & Series custom slots) ───
         // Shared memoized promise to avoid duplicate recursive collections queries
@@ -750,14 +1122,24 @@ class HomePage extends Page {
                     // this period must not be surfaced in the merged dashboard row.
                     const maxDays = parseInt(storage.getItem('pref:nextUpMaxDays'), 10);
                     const daysLimit = isNaN(maxDays) ? 365 : maxDays;
-                    const mergedParams = { limit: homeRowLimit };
+                    // Include SeriesPrimaryImageTag and backdrop image tags so landscape cards have complete artwork metadata
+                    const mergedParams = {
+                        limit: homeRowLimit,
+                        // Append rating fields when card rating badges are enabled, so the merged
+                        // continue/next-up row already carries scores without an extra round-trip.
+                        fields: `Overview,SeriesPrimaryImageTag,SeriesThumbImageTag,ParentThumbImageTag,BackdropImageTags,ParentBackdropImageTags${storage.getItem('pref:cardRatingsEnabled') === 'true' ? ',CommunityRating,CriticRating' : ''}`
+                    };
 
                     // Retrieve configured mark as watched threshold fraction and percentage
                     const thresholdFraction = PlayerSettings.getWatchedThresholdFraction();
                     const watchedThresholdPct = Math.round(thresholdFraction * 100);
+                    const enableRewatching = Boolean(PlayerSettings.get('enableRewatchingInNextUp'));
 
-                    // Pass watched threshold percentage to server companion plugin query parameters
+                    // Pass watched threshold percentage and rewatching preference to companion plugin
                     mergedParams.watchedThreshold = watchedThresholdPct;
+                    if (enableRewatching) {
+                        mergedParams.enableRewatching = true;
+                    }
 
                     // Calculate cutoff threshold timestamp if a positive limit is enforced
                     let cutoffIso = null;
@@ -779,10 +1161,10 @@ class HomePage extends Page {
                         const preflight = this._consumePrefetch('merged');
                         const response = await (preflight || api.getMergedRows(mergedParams));
 
-                        // Verify that response contains valid items and no corrupted zero IDs
+                        // Verify that response contains a valid Items array and no corrupted zero IDs.
                         // Older or misconfigured server plugins can return Id: "0", which causes broken routes.
                         const hasCorruptIds = response?.Items?.some((i) => !i.Id || i.Id === '0');
-                        if (response && response.Items && response.Items.length > 0 && !hasCorruptIds) {
+                        if (response && Array.isArray(response.Items) && !hasCorruptIds) {
                             // Defensively filter items to ensure finished items and items exceeding watched threshold are excluded
                             const filteredPluginItems = response.Items.filter((item) => {
                                 // Exclude invalid items and container folders
@@ -793,8 +1175,8 @@ class HomePage extends Page {
                                 // Reconcile against recent authoritative playback stop state
                                 this._reconcileItemPlaybackState(item);
 
-                                // Exclude items already marked as watched/played
-                                if (item.UserData?.Played) {
+                                // Exclude items already marked as watched/played unless rewatching in Next Up is enabled
+                                if (item.UserData?.Played && !enableRewatching) {
                                     return false;
                                 }
 
@@ -811,12 +1193,10 @@ class HomePage extends Page {
                                 return true;
                             });
 
-                            if (filteredPluginItems.length > 0) {
-                                log.info(
-                                    'Successfully fetched and verified merged items from server-side Litefin plugin'
-                                );
-                                return filteredPluginItems;
-                            }
+                            // Empty array from a healthy companion plugin means zero active items
+                            // (e.g. after marking the last item played) — avoid firing legacy endpoints.
+                            log.info('Successfully fetched and verified merged items from server-side Litefin plugin');
+                            return filteredPluginItems.length > 0 ? filteredPluginItems : null;
                         }
 
                         if (hasCorruptIds) {
@@ -894,8 +1274,8 @@ class HomePage extends Page {
                             // Reconcile against recent authoritative playback stop state
                             this._reconcileItemPlaybackState(item);
 
-                            // Drop items already watched or completed
-                            if (item.UserData?.Played) return false;
+                            // Drop items already watched or completed unless rewatching in Next Up is enabled
+                            if (item.UserData?.Played && !enableRewatching) return false;
 
                             // Filter out next-up items that have already been partially played,
                             // as those are already accounted for in the continue watching row list.
@@ -1074,6 +1454,7 @@ class HomePage extends Page {
                     const res = await (preflight || api.getNextUp(params));
                     if (!res?.Items?.length) return null;
 
+                    const enableRewatching = Boolean(PlayerSettings.get('enableRewatchingInNextUp'));
                     const filtered = res.Items.filter((item) => {
                         // Defensive guard: Drop non-playable container folders (e.g. Season/Series)
                         if (!item || item.Type === 'Season' || item.Type === 'Series' || item.IsFolder) return false;
@@ -1081,8 +1462,8 @@ class HomePage extends Page {
                         // Reconcile against recent authoritative playback stop state
                         this._reconcileItemPlaybackState(item);
 
-                        // Drop items already watched or completed
-                        if (item.UserData?.Played) return false;
+                        // Drop items already watched or completed unless rewatching in Next Up is enabled
+                        if (item.UserData?.Played && !enableRewatching) return false;
 
                         const position = item.UserData?.PlaybackPositionTicks || 0;
                         return position === 0;
@@ -1096,7 +1477,8 @@ class HomePage extends Page {
         // ── Priority 2: Latest per library ───────────────────────────────────
         // Each library gets its own descriptor so they can render independently
         // as they resolve, rather than waiting for all libraries to finish.
-        const hidePlayedInLatest = storage.getItem('pref:hidePlayedInLatest') === 'true';
+        // Evaluate preference through the resolver to honor user setting and server fallback.
+        const hidePlayedInLatest = this._shouldHidePlayedInLatest();
 
         for (const lib of this._libraries) {
             descriptors.push({
@@ -1137,7 +1519,9 @@ class HomePage extends Page {
                         return this._preFetchedItems.length > 0 ? this._preFetchedItems : null;
                     }
                     try {
-                        const params = hidePlayedInLatest ? { Filters: 'IsUnplayed' } : {};
+                        // Pass isPlayed: false to /Items/Latest when hiding played items.
+                        // When false (showing all), omit isPlayed so both played and unplayed media are returned.
+                        const params = hidePlayedInLatest ? { isPlayed: false } : {};
                         params.Limit = homeRowLimit;
                         const items = await api.getLatestItems(lib.Id, params);
                         return items?.length > 0 ? items : null;
@@ -1147,6 +1531,20 @@ class HomePage extends Page {
                     }
                 }
             });
+        }
+
+        // ── Priority 2: Recommendation rows ──────────────────────────────────
+        // Placed ahead of the per-library Latest rows so the default order puts them first.
+        const recommendationDescriptors = this._getRecommendationDescriptors(homeRowLimit);
+        if (recommendationDescriptors.length > 0) {
+            const firstLatest = descriptors.findIndex((d) => d.priority >= 2);
+            descriptors.splice(firstLatest < 0 ? descriptors.length : firstLatest, 0, ...recommendationDescriptors);
+        }
+
+        // ── Priority 2: Home Screen Sections server plugin rows ──────────────
+        // Appended after the native rows; the layout editor can move or hide them.
+        if (isHomeScreenSectionsEnabled(storage) && this._hssSections.length > 0) {
+            descriptors.push(...this._getHssProvider().buildDescriptors(this._hssSections, homeRowLimit));
         }
 
         // Sort by ascending priority so we render in order
@@ -1179,6 +1577,179 @@ class HomePage extends Page {
 
         // Apply dynamic user layout sorting and visibility filtering
         return homeLayoutManager.applyLayout(descriptors);
+    }
+
+    /**
+     * Builds the recommendation rows: "Because you watched" plus the optional
+     * actor / director / studio / genre rows. They share one set of excluded ids
+     * and one serial queue, so no title appears in two rows, and one request
+     * for recent plays. Row titles name the chosen source, so they are filled
+     * in when the fetch resolves.
+     *
+     * @param {number} homeRowLimit
+     * @returns {RowDescriptor[]}
+     * @private
+     */
+    _getRecommendationDescriptors(homeRowLimit) {
+        // --------------------------------------------------------------------
+        // Master recommendation switch: if disabled, skip all recommendation rows completely
+        // --------------------------------------------------------------------
+        if (storage.getItem('pref:enableRecommendationRows') !== 'true') return [];
+
+        const bywEnabled = storage.getItem('pref:becauseYouWatched') === 'true';
+        const rowCount = clampRowCount(storage.getItem('pref:recommendationRowCount'));
+        const tasteKinds = TASTE_KINDS.filter((kind) => storage.getItem(TASTE_PREF_KEYS[kind]) === 'true');
+        if (!bywEnabled && tasteKinds.length === 0) return [];
+
+        const exclude = new Set();
+        const queue = createSerialQueue();
+        const onError = (msg, err) => log.warn(msg, err);
+
+        let playedPromise = null;
+        const getPlayed = () => {
+            if (!playedPromise) {
+                // Query recently played history to feed recommendation algorithms.
+                // Clear cached promise on failure so subsequent row retries can re-fetch.
+                playedPromise = api
+                    .getItems({
+                        Filters: 'IsPlayed',
+                        SortBy: 'DatePlayed',
+                        SortOrder: 'Descending',
+                        IncludeItemTypes: 'Movie,Episode',
+                        Fields: 'SeriesId,SeriesName',
+                        Limit: 60
+                    })
+                    .then((res) => res?.Items || [])
+                    .catch((err) => {
+                        playedPromise = null;
+                        throw err;
+                    });
+            }
+            return playedPromise;
+        };
+
+        const descriptors = [];
+
+        if (bywEnabled) {
+            const bywCount = rowCount;
+            const loadBywRow = createBecauseWatchedLoader({
+                getPlayed,
+                getSimilar: async (id) => {
+                    const res = await api.getSimilar(id, {
+                        Limit: homeRowLimit + 6,
+                        IncludeItemTypes: 'Movie,Series',
+                        Fields: 'PrimaryImageAspectRatio,UserData'
+                    });
+                    return res?.Items || [];
+                },
+                onError,
+                exclude,
+                queue
+            });
+
+            for (let i = 0; i < bywCount; i++) {
+                descriptors.push({
+                    id: `${BYW_ROW_ID_PREFIX}${i + 1}`,
+                    title: i18n.t('HeaderBecauseYouWatched'),
+                    priority: 2,
+                    layout: 'portrait',
+                    cardType: 'poster',
+                    contextType: 'suggestion',
+                    fetchFn: async function () {
+                        const row = await loadBywRow(i);
+                        if (!row) return null;
+                        this.title = i18n.t('SimilarTo', [row.sourceName]);
+                        return row.items.slice(0, homeRowLimit);
+                    }
+                });
+            }
+        }
+
+        if (tasteKinds.length > 0) {
+            // Request canonical metadata fields including StudioItems for robust multi-server compatibility
+            const detailFields = 'People,Studios,StudioItems,Genres,GenreItems,PrimaryImageAspectRatio';
+            const tasteExclude = new Set();
+            const getProfile = createTasteProfileProvider({
+                getPlayed,
+                getDetails: async (ids) => {
+                    const res = await api.getItems({
+                        Ids: ids.join(','),
+                        Limit: ids.length,
+                        SortBy: 'SortName',
+                        Fields: detailFields
+                    });
+                    return res?.Items || [];
+                },
+                getFavorites: async () => {
+                    const res = await api.getItems({
+                        Filters: 'IsFavorite',
+                        IncludeItemTypes: 'Movie,Series',
+                        Limit: 20,
+                        Fields: detailFields
+                    });
+                    return res?.Items || [];
+                },
+                exclude: tasteExclude,
+                onError
+            });
+
+            const fetchByKind = async (kind, source) => {
+                const params = {
+                    IncludeItemTypes: 'Movie,Series',
+                    Filters: 'IsUnplayed',
+                    SortBy: 'Random',
+                    // A wide pool: earlier rows claim titles, and a narrow pool (one director or studio)
+                    // would otherwise drop below the minimum depending on which random titles they took.
+                    Limit: homeRowLimit * 2 + 10,
+                    Fields: 'PrimaryImageAspectRatio,UserData'
+                };
+                if (kind === 'actor' || kind === 'director') {
+                    params.PersonIds = source.id;
+                    params.PersonTypes = kind === 'actor' ? 'Actor' : 'Director';
+                } else if (kind === 'studio') {
+                    params.StudioIds = source.id;
+                } else {
+                    params.Genres = source.name;
+                }
+                const res = await api.getItems(params);
+                return res?.Items || [];
+            };
+
+            // Taste rows only skip titles you already watched. They deliberately do not claim titles from
+            // each other or from Because You Watched: rows load lazily in scroll order, and claiming made
+            // a small pool (one director or studio) appear or vanish depending on what loaded first.
+            const loadTasteRow = createTasteRowLoader({
+                getProfile,
+                fetchByKind,
+                exclude: tasteExclude,
+                claimTitles: false,
+                queue,
+                onError,
+                rowLimit: homeRowLimit,
+                onTrace: (msg) => log.info(`Recommendations ${msg}`)
+            });
+
+            for (const kind of tasteKinds) {
+                for (let i = 0; i < rowCount; i++) {
+                    descriptors.push({
+                        id: `${RECO_ROW_ID_PREFIX}${kind}-${i + 1}`,
+                        title: i18n.t(TASTE_HEADER_KEYS[kind]),
+                        priority: 2,
+                        layout: 'portrait',
+                        cardType: 'poster',
+                        contextType: 'suggestion',
+                        fetchFn: async function () {
+                            const row = await loadTasteRow(kind, i);
+                            if (!row) return null;
+                            this.title = i18n.t(TASTE_TITLE_KEYS[kind], [row.sourceName]);
+                            return row.items.slice(0, homeRowLimit);
+                        }
+                    });
+                }
+            }
+        }
+
+        return descriptors;
     }
 
     // =========================================================================
@@ -1252,13 +1823,18 @@ class HomePage extends Page {
             if (cache) {
                 log.info('Restoring homepage from cache');
                 this._restoreFromCache(cache);
+                this._hssSections = cache.hssSections || [];
 
                 // Re-initialize the hero carousel from cached items — no API call needed.
                 // The enableHero preference is re-checked so the user's current setting
                 // is always honoured even after a settings change between navigations.
-                const enableHero = storage.getItem('pref:heroCarousel') !== 'false';
+                const enableHero = layoutManager.isHeroCarouselEnabled();
                 if (enableHero && cache.heroItems && cache.heroItems.length > 0) {
                     this._initHeroCarouselFromItems(cache.heroItems);
+                    // Items cached before the plugin system was ready have no ratings yet
+                    if (cache.heroItems.some((item) => !item._mdbMetadata)) {
+                        this._scheduleHeroMdbEnrichment(cache.heroItems);
+                    }
                 }
             } else {
                 // ─── Step 0.5: Fire resume/next-up prefetch in parallel ──────
@@ -1269,6 +1845,10 @@ class HomePage extends Page {
                 // Views round-trip; the row fetchFns consume the in-flight
                 // promises via _consumePrefetch().
                 this._fireRowPrefetch();
+
+                // Home Screen Sections list loads in parallel with the Views request
+                // below; it resolves to [] on any failure and never rejects.
+                const hssPromise = this._loadHomeScreenSections();
 
                 // ─── Step 1: Load core dependencies ──────────────────────────────
                 // Libraries are shared across multiple descriptors.
@@ -1284,6 +1864,8 @@ class HomePage extends Page {
                         state.set('home:libraries', this._libraries);
                     }
                 }
+
+                this._hssSections = await hssPromise;
 
                 if (!this._isMounted) return;
 
@@ -1310,7 +1892,7 @@ class HomePage extends Page {
                 // hero placeholder when its data arrives.
                 // Insert a static placeholder so the hero area is sized correctly
                 // while data loads (no animated shimmer — just dark rectangles).
-                const enableHero = storage.getItem('pref:heroCarousel') !== 'false';
+                const enableHero = layoutManager.isHeroCarouselEnabled();
                 if (enableHero) {
                     this._insertHeroSkeleton();
                     heroPromise = this._loadHeroCarousel().catch((err) => log.error('Hero carousel failed', err));
@@ -1332,7 +1914,7 @@ class HomePage extends Page {
 
             // If restored from cache, replace fetchFns with cached item arrays
             if (cache) {
-                this._applyCachedRowData(descriptors, cache.rows);
+                this._applyCachedRowData(descriptors, cache.rows, cache.rowTitles);
             }
 
             // Validate focus target exists in the generated descriptors
@@ -1378,15 +1960,11 @@ class HomePage extends Page {
             const targetIndex = targetRowId ? descriptors.findIndex((d) => d.id === targetRowId) : -1;
 
             // Determine how many rows to mount eagerly at page startup.
-            // EAGER_ROW_COUNT covers the top visible viewport (e.g. 3 rows).
-            // If restoring focus to a row beyond the initial count, we extend the eager
-            // slice up to and including that target row so its DOM position and focus
-            // target are fully prepared before the splash overlay is dismissed.
-            let eagerCount = Math.min(EAGER_ROW_COUNT, descriptors.length);
-            if (targetIndex !== -1 && targetIndex >= eagerCount) {
-                // Ensure target row is included in the eagerly mounted batch
-                eagerCount = targetIndex + 1;
-            }
+            // Always mounts EAGER_ROW_COUNT (3) plus any focus restoration target, and
+            // contiguously includes pre-fetched / in-memory core rows (up to
+            // EAGER_PREFETCH_CAP = 7) before hiding the splash screen so pre-fetched
+            // rows never trigger late DOM insertions mid-scroll.
+            const eagerCount = this._resolveEagerRowCount(descriptors, targetIndex);
 
             // Slice out the eager descriptors and queue the remaining for deferred loading.
             // Filter out any descriptor the registry already rendered (e.g. rows
@@ -1412,8 +1990,27 @@ class HomePage extends Page {
             if (enrichPromise) {
                 eagerPromises.push(enrichPromise);
             }
-            await Promise.all(eagerPromises);
+            // Spread pre-fetched/cached eager row builds across macrotask ticks so
+            // Tizen Chromium never stacks 6+ VirtualCardRow mounts in one Long Task.
+            this._rowRenderGateActive = true;
+            this._hasRenderedRowInTurn = false;
+            try {
+                await Promise.all(eagerPromises);
+            } finally {
+                this._rowRenderGateActive = false;
+                this._hasRenderedRowInTurn = false;
+            }
             if (!this._isMounted) return;
+
+            // Let Chromium finish fetching and off-thread decoding the initially
+            // mounted cards across all eager rows (including rows below 1080px)
+            // behind the splash screen for a tight bounded window so the user's
+            // very first downward scroll hits pre-decoded GPU textures.
+            const rowsContainer = this.$('#home-rows');
+            if (rowsContainer && typeof lazyLoader.waitForContainerDecode === 'function') {
+                await lazyLoader.waitForContainerDecode(rowsContainer, 650);
+                if (!this._isMounted) return;
+            }
 
             // Dismiss the loading spinner now that critical content is rendered.
             // If there's a focus target, _hideSplash() in Step 7 handles it after
@@ -1466,29 +2063,36 @@ class HomePage extends Page {
             });
 
             // ─── Step 9: Setup lazy-loading for remaining deferred rows ──────
-            // If deferred descriptors remain, attach the IntersectionObserver and idle
-            // prefetcher to progressively mount them as the user scrolls down.
+            // On compact layouts where only eager rows render or before deferred batches load,
+            // ensure cache serialization runs shortly after mount (500ms) so rapid navigation
+            // (/home -> /library) preserves cache for instant back-navigation.
+            this._eagerCacheTimer = setTimeout(() => {
+                this._eagerCacheTimer = null;
+                if (this._isMounted && !this._wasPageCached) {
+                    this._cacheHomeState();
+                }
+            }, 500);
+
             if (this._deferredDescriptors.length > 0) {
                 this._setupHomeScrollObserver();
-                this._scheduleHomeIdlePrefetch(400);
+                this._scheduleHomeIdlePrefetch(350);
+                this._scheduleDeferredNetworkPrefetch(300);
             } else {
-                // All rows were rendered eagerly (short page or target near bottom)
-                this._prewarmScrollCache();
+                // All rows mounted eagerly: finalize readiness and schedule prompt cache refresh
                 this.restoreScrollFocusWhenReady();
                 this.markReady();
-                if (!cache) {
-                    this._savePageCache();
-                }
+                this._scheduleDeferredBatchCacheRefresh();
             }
         } catch (error) {
             log.error('Pipeline failed', error);
 
             // Check for network/server-offline errors
             if (error.name === 'ServerUnreachableError' || error.isNetworkError) {
-                log.warn('Server unreachable. Redirecting to OfflinePage.');
+                log.warn('Server unreachable. Redirecting to OfflinePage with returnUrl set to /home.');
                 state.set('server:offline', true);
-                state.set('user:authenticated', false);
-                router.navigate('/offline', { replace: true });
+                state.set('server:connected', false);
+                state.set('offline:returnPath', '/home');
+                router.navigate('/offline?returnUrl=%2Fhome', { replace: true });
                 return;
             }
 
@@ -1567,8 +2171,8 @@ class HomePage extends Page {
                 sectionEl.style.setProperty('--card-expansion', '0px');
             } else if (isModern || isModernPosters) {
                 const scale = isModernPosters
-                    ? (parseFloat(storage.getItem('pref:modernPostersCardSizeScale')) || 1.2)
-                    : (parseFloat(storage.getItem('pref:modernCardSizeScale')) || 1.2);
+                    ? parseFloat(storage.getItem('pref:modernPostersCardSizeScale')) || 1.2
+                    : parseFloat(storage.getItem('pref:modernCardSizeScale')) || 1.2;
                 const itemMargin = Math.round(26 * scale);
                 sectionEl.style.setProperty('--card-width', `${Math.round(212 * scale)}px`);
                 sectionEl.style.setProperty('--card-height', `${Math.round(318 * scale)}px`);
@@ -1696,6 +2300,31 @@ class HomePage extends Page {
     }
 
     /**
+     * Serializes row DOM builds across separate macrotask turns when a parallel
+     * batch resolves together (e.g. cached or `/Litefin/Items/Latest` rows).
+     * The first row renders synchronously without delay; each subsequent row
+     * yields via `setTimeout(0)` so input/compositing never wait behind 6+ rows.
+     *
+     * @private
+     * @returns {Promise<void>}
+     */
+    _acquireRowRenderTurn() {
+        const nextTurn = this._rowRenderQueue.then(() => {
+            if (!this._isMounted || !this._rowRenderGateActive) {
+                return undefined;
+            }
+            if (!this._hasRenderedRowInTurn) {
+                this._hasRenderedRowInTurn = true;
+                return undefined;
+            }
+            return new Promise((resolve) => setTimeout(resolve, 0));
+        });
+        // Keep queue settled even if an upstream caller is interrupted
+        this._rowRenderQueue = nextTurn.catch(() => {});
+        return nextTurn;
+    }
+
+    /**
      * Loads data for a single row descriptor, then replaces its skeleton
      * placeholder with the fully rendered VirtualCardRow.
      *
@@ -1750,19 +2379,30 @@ class HomePage extends Page {
                 return false;
             }
 
+            // Wait for our staggered macrotask turn when batch-mounting multiple rows
+            if (this._rowRenderGateActive) {
+                await this._acquireRowRenderTurn();
+                if (!this._isMounted || this._rowRegistry.has(descriptor.id)) {
+                    return false;
+                }
+            }
+
             // Find the placeholder and replace it with a live row
             this._renderRow(descriptor, items);
 
-            // Speculative image pre-warming is deferred to an idle period or timer
-            // so critical DOM construction and visible image decodes get full bandwidth.
-            if (typeof requestIdleCallback !== 'undefined') {
-                requestIdleCallback(() => {
-                    if (this._isMounted) this._preWarmImagesForRow(descriptor, items);
-                });
-            } else {
-                setTimeout(() => {
-                    if (this._isMounted) this._preWarmImagesForRow(descriptor, items);
-                }, 200);
+            // Gate speculative image pre-warming behind idleGate so row card decoding
+            // and ScrollController animations on /home never compete with background bursts.
+            const prewarmTask = idleGate.runWhenIdle(
+                () => {
+                    if (this._isMounted) {
+                        this._preWarmImagesForRow(descriptor, items);
+                    }
+                },
+                4000,
+                0
+            );
+            if (prewarmTask && this._rowPrewarmTasks) {
+                this._rowPrewarmTasks.push(prewarmTask);
             }
             this._checkFocusRestoration(descriptor.id, true);
             return true;
@@ -1824,14 +2464,17 @@ class HomePage extends Page {
         if (latestDescriptors.length === 0) return;
 
         const libraryIds = latestDescriptors.map((d) => d.id.replace('latest-', ''));
-        const hidePlayed = storage.getItem('pref:hidePlayedInLatest') === 'true';
+        // Resolve whether watched content should be omitted from batch pre-fetch
+        const hidePlayed = this._shouldHidePlayedInLatest();
         // Ensure we read the canonical pref:homeRowsLimit user preference (defaulting to 12)
         const homeRowLimit = parseInt(storage.getItem('pref:homeRowsLimit') || '12', 10);
 
         try {
             const batchMap = await api.getBatchLatest(libraryIds, {
                 limit: homeRowLimit,
-                fields: 'BackdropImageTags,ParentBackdropImageTags,Tags,Status,EndDate,SeriesPrimaryImageTag',
+                // Append rating fields when card rating badges are enabled, so the
+                // pre-fetched latest rows already carry the scores they need to render.
+                fields: `BackdropImageTags,ParentBackdropImageTags,Tags,Status,EndDate,SeriesPrimaryImageTag${storage.getItem('pref:cardRatingsEnabled') === 'true' ? ',CommunityRating,CriticRating' : ''}`,
                 ...(hidePlayed ? { isPlayed: false } : {})
             });
 
@@ -1874,21 +2517,28 @@ class HomePage extends Page {
             if (!this._isMounted) return;
             const group = priorityGroups.get(p);
             if (group) {
-                await Promise.all(group.map((d) => this._loadAndRenderRow(d)));
+                // Stagger row DOM mounts when a priority bucket contains multiple rows
+                if (group.length > 1) {
+                    this._rowRenderGateActive = true;
+                    this._hasRenderedRowInTurn = false;
+                }
+                try {
+                    await Promise.all(group.map((d) => this._loadAndRenderRow(d)));
+                } finally {
+                    this._rowRenderGateActive = false;
+                    this._hasRenderedRowInTurn = false;
+                }
             }
         }
 
         // ─── Post-background cleanup ──────────────────────────────────────
         if (!this._isMounted) return;
 
-        this._prewarmScrollCache();
+        // Mark ready right away and defer the full-row offsetTop walk + cache
+        // write until idle so scrolling stays free of synchronous layout flushes.
         this.restoreScrollFocusWhenReady();
         this.markReady();
-
-        // Save page cache for instant back-navigation (skip if restoring from cache)
-        if (!this._wasPageCached) {
-            this._savePageCache();
-        }
+        this._scheduleDeferredBatchCacheRefresh();
     }
 
     // =========================================================================
@@ -1901,7 +2551,7 @@ class HomePage extends Page {
      * Called by:
      *   - The IntersectionObserver sentinel when the user scrolls near the bottom.
      *   - The D-pad leaveDown hook on the last rendered live row.
-     *   - The idle prefetch timer (1.2 s after initial rows are painted).
+     *   - The idle prefetch timer (shortly after initial rows are painted).
      *
      * @param {boolean} [autoFocus=false] - Whether to move D-pad focus to the
      *   first newly rendered row (true when triggered by D-pad leaveDown).
@@ -1912,39 +2562,51 @@ class HomePage extends Page {
         if (this._nextDeferredDescIndex >= this._deferredDescriptors.length) return;
 
         // If viewport is actively running a scroll animation and this isn't an explicit
-        // user navigation request (autoFocus), DEFER THE RENDER — but still start the
-        // network fetch for the next batch right now so the slow HTTP round-trip
-        // overlaps with the scroll animation instead of delaying the boundary
-        // keypress that follows it. Rendering stays paused to keep the compositor
-        // frame budget clean at 60fps.
-        if (!autoFocus && window.__scrollController && window.__scrollController.isAnimating) {
+        // user navigation request (autoFocus), defer the DOM render until scrolling settles.
+        // Asynchronous network prefetching starts immediately so network latency overlaps
+        // with the animation rather than stalling after the scroll finishes.
+        const isScrollAnimating =
+            (scrollController && scrollController.isAnimating) ||
+            (typeof window !== 'undefined' && window.__scrollController && window.__scrollController.isAnimating);
+
+        if (!autoFocus && isScrollAnimating) {
+            // Kick off asynchronous HTTP prefetch for the next batch immediately
             const peekStart = this._nextDeferredDescIndex;
             const peekEnd = Math.min(peekStart + DEFERRED_BATCH_SIZE_BACKGROUND, this._deferredDescriptors.length);
             const peekBatch = this._deferredDescriptors.slice(peekStart, peekEnd);
             for (const d of peekBatch) {
                 this._prefetchRow(d);
             }
-            const onScrollFinish = () => {
-                eventBus.off('scroll:finished', onScrollFinish);
-                if (
-                    this._isMounted &&
-                    !this._isDeferredLoading &&
-                    this._nextDeferredDescIndex < this._deferredDescriptors.length
-                ) {
-                    this._loadNextDeferredBatch(false);
-                }
-            };
-            eventBus.on('scroll:finished', onScrollFinish);
+
+            // Register a single-shot listener to mount immediately once the current scroll step finishes
+            if (!this._pendingScrollFinishedBatch) {
+                this._pendingScrollFinishedBatch = true;
+                const onScrollFinish = () => {
+                    this._pendingScrollFinishedBatch = false;
+                    eventBus.off('scroll:finished', onScrollFinish);
+                    if (
+                        this._isMounted &&
+                        !this._isDeferredLoading &&
+                        this._nextDeferredDescIndex < this._deferredDescriptors.length
+                    ) {
+                        this._loadNextDeferredBatch(false);
+                    }
+                };
+                eventBus.once('scroll:finished', onScrollFinish);
+            }
             return;
         }
 
         this._isDeferredLoading = true;
+        if (typeof markPerfOperation === 'function') markPerfOperation('HomePage._loadNextDeferredBatch');
+
+        // Check if a pending boundary Down press requested autofocus
+        let shouldAutoFocus = Boolean(autoFocus || this._autoFocusOnLoad);
+        this._autoFocusOnLoad = false;
 
         // Slice out the next batch from the deferred descriptor queue.
-        // Explicit user triggers (autoFocus) consume a small batch so the cursor
-        // lands on the first new row with minimal work; background prefetch
-        // consumes a larger lookahead batch to stay ahead of ongoing navigation.
-        const batchSize = autoFocus ? DEFERRED_BATCH_SIZE : DEFERRED_BATCH_SIZE_BACKGROUND;
+        // Explicit user triggers consume DEFERRED_BATCH_SIZE (2) to ensure a smooth cushion
+        const batchSize = shouldAutoFocus ? DEFERRED_BATCH_SIZE : DEFERRED_BATCH_SIZE_BACKGROUND;
         const startIdx = this._nextDeferredDescIndex;
         const endIdx = Math.min(startIdx + batchSize, this._deferredDescriptors.length);
         const batch = this._deferredDescriptors.slice(startIdx, endIdx);
@@ -1964,25 +2626,20 @@ class HomePage extends Page {
             container.appendChild(sentinel);
         }
 
-        // Track the first descriptor key that successfully renders for autofocus
+        // Track rendered rows for autofocus
         let firstRenderedDescId = null;
+        let renderedCount = 0;
 
         // Progressive frame-by-frame rendering:
-        // Instead of executing all 3 batch rows synchronously in a single turn of the
-        // event loop, we render one row per animation frame. This spreads DOM element
-        // creation, virtual window sizing, and initial image loads across frames,
-        // eliminating the multi-frame main thread freeze.
+        // Spreads DOM element creation and VirtualCardRow instantiation across animation frames
         for (const descriptor of batch) {
             if (!this._isMounted) break;
             try {
-                await this._loadAndRenderRow(descriptor).then((rendered) => {
-                    // Only autofocus to rows that were actually rendered in THIS
-                    // batch. Skipped duplicates (already in the registry), empty
-                    // rows, and failures must not steal the D-pad focus — that
-                    // previously caused pressing Down at the boundary to teleport
-                    // focus UP into an already-rendered row.
-                    if (rendered && !firstRenderedDescId) firstRenderedDescId = descriptor.id;
-                });
+                const rendered = await this._loadAndRenderRow(descriptor);
+                if (rendered) {
+                    renderedCount++;
+                    if (!firstRenderedDescId) firstRenderedDescId = descriptor.id;
+                }
 
                 // Yield to the browser between row renders
                 await new Promise((resolve) => requestAnimationFrame(resolve));
@@ -1991,14 +2648,50 @@ class HomePage extends Page {
             }
         }
 
+        // Re-check if a boundary Down press arrived mid-flight while this batch was mounting.
+        // Captures any late D-pad trigger that occurred while earlier rows in this batch were awaiting.
+        if (this._autoFocusOnLoad) {
+            shouldAutoFocus = true;
+            this._autoFocusOnLoad = false;
+        }
+
+        // If this batch was triggered by a user boundary press and all descriptors in the batch
+        // were empty (e.g. 0-item plugin rows or empty libraries), automatically continue
+        // consuming subsequent descriptors until at least 1 non-empty row renders or queue empties.
+        while (
+            shouldAutoFocus &&
+            renderedCount === 0 &&
+            this._isMounted &&
+            this._nextDeferredDescIndex < this._deferredDescriptors.length
+        ) {
+            const nextDesc = this._deferredDescriptors[this._nextDeferredDescIndex++];
+            this._insertSkeletonRows([nextDesc]);
+            if (sentinel && container) {
+                container.appendChild(sentinel);
+            }
+            try {
+                const rendered = await this._loadAndRenderRow(nextDesc);
+                if (rendered) {
+                    renderedCount++;
+                    if (!firstRenderedDescId) firstRenderedDescId = nextDesc.id;
+                }
+                await new Promise((resolve) => requestAnimationFrame(resolve));
+            } catch (err) {
+                log.warn(`Follow-up deferred row "${nextDesc.id}" failed`, err);
+            }
+        }
+
+        // Clear sentinel loading state now that mounting is complete
+        this._setSentinelLoading(false);
+
         if (!this._isMounted) {
             this._isDeferredLoading = false;
             return;
         }
 
-        // Optionally move D-pad focus to the first newly rendered row
+        // Move D-pad focus to the first newly rendered row
         // Do NOT autofocus if a modal focus trap (e.g. ExitDialog) is open
-        if (autoFocus && firstRenderedDescId && !focusManager.isTrapped()) {
+        if (shouldAutoFocus && firstRenderedDescId && !focusManager.isTrapped()) {
             const entry = this._rowRegistry.get(firstRenderedDescId);
             if (entry && entry.sectionEl) {
                 const rowId = firstRenderedDescId;
@@ -2010,23 +2703,57 @@ class HomePage extends Page {
             }
         }
 
-        // Persist newly rendered rows into the page cache
-        if (!this._wasPageCached) {
-            this._savePageCache();
-        }
-
         this._isDeferredLoading = false;
+        this._lastDeferredBatchAt = Date.now();
 
         // If there are still rows left, schedule the next idle row prefetch
-        // so deferred content loads progressively ahead of time in small 1-row chunks.
+        // and keep asynchronous network prefetching replenished ahead of navigation
         if (this._nextDeferredDescIndex < this._deferredDescriptors.length) {
-            this._scheduleHomeIdlePrefetch(300);
+            this._scheduleDeferredBatchFollowup();
+            this._scheduleDeferredNetworkPrefetch(200);
         } else {
-            // All deferred rows are loaded — run final cleanup
-            this._prewarmScrollCache();
+            // All deferred rows are loaded — queue cache serialization and scroll-cache
+            // prewarming ONCE here behind an idle task instead of running them after
+            // intermediate batches. Finalize readiness immediately.
+            this._scheduleDeferredBatchCacheRefresh();
             this.restoreScrollFocusWhenReady();
             this.markReady();
         }
+    }
+
+    /**
+     * Queues a deduplicated idle task that prewarms the ScrollController offset
+     * cache and serializes the page cache for back-navigation.
+     *
+     * Both operations walk every rendered row and are far too expensive to run
+     * synchronously inside `_loadNextDeferredBatch()` while the user is holding
+     * Down at the bottom of the page.
+     *
+     * @private
+     */
+    _scheduleDeferredBatchCacheRefresh() {
+        if (this._deferredCacheTask) return; // one pending task covers all batches
+
+        this._deferredCacheTask = idleGate.runWhenIdle(
+            () => {
+                this._deferredCacheTask = null;
+                if (!this._isMounted) return;
+
+                // Re-defer if a scroll animation resumed right as the idle callback fired
+                if (scrollController && scrollController.isAnimating) {
+                    this._scheduleDeferredBatchCacheRefresh();
+                    return;
+                }
+
+                this._prewarmScrollCache();
+
+                if (!this._wasPageCached) {
+                    this._savePageCache();
+                }
+            },
+            2000,
+            0 // unbounded: wait for a genuinely quiet UI
+        );
     }
 
     /**
@@ -2067,20 +2794,154 @@ class HomePage extends Page {
 
     /**
      * Schedules a low-priority idle background prefetch.
-     * Silently loads deferred rows in small 1-row batches so content is ready
+     * Silently loads deferred rows in small batches so content is ready
      * before the user scrolls or navigates down to it.
      *
-     * @param {number} [delay=400] - Delay in ms before triggering prefetch
+     * @param {number} [delay=350] - Quiet threshold in ms before triggering prefetch
      * @private
      */
-    _scheduleHomeIdlePrefetch(delay = 400) {
-        if (this._homeIdlePrefetchTimer) clearTimeout(this._homeIdlePrefetchTimer);
-        this._homeIdlePrefetchTimer = setTimeout(() => {
-            if (this._isMounted && this._nextDeferredDescIndex < this._deferredDescriptors.length) {
-                log.debug('Home idle prefetch triggered');
-                this._loadNextDeferredBatch(false);
+    _scheduleHomeIdlePrefetch(delay = 350) {
+        if (this._homeIdlePrefetchTask) {
+            idleGate.cancel(this._homeIdlePrefetchTask);
+            this._homeIdlePrefetchTask = null;
+        }
+        if (this._homeIdlePrefetchTimer) {
+            clearTimeout(this._homeIdlePrefetchTimer);
+            this._homeIdlePrefetchTimer = null;
+        }
+
+        this._homeIdlePrefetchTask = idleGate.runWhenIdle(
+            () => {
+                this._homeIdlePrefetchTask = null;
+                if (this._isMounted && this._nextDeferredDescIndex < this._deferredDescriptors.length) {
+                    log.debug('Home idle prefetch triggered');
+                    this._loadNextDeferredBatch(false);
+                }
+            },
+            delay,
+            0 // unbounded: wait for genuine idleness so D-pad scrolling is never disturbed
+        );
+    }
+
+    /**
+     * Schedules the next deferred batch after a minimum real-time gap.
+     * Enforces a 150ms spacing between batch renders to yield frames to the compositor.
+     *
+     * @private
+     */
+    _scheduleDeferredBatchFollowup() {
+        if (this._homeIdlePrefetchTimer) {
+            clearTimeout(this._homeIdlePrefetchTimer);
+            this._homeIdlePrefetchTimer = null;
+        }
+
+        const elapsed = Date.now() - (this._lastDeferredBatchAt || 0);
+        const wait = DEFERRED_BATCH_MIN_SPACING_MS - elapsed;
+
+        const registerNext = () => {
+            this._homeIdlePrefetchTimer = null;
+            if (!this._isMounted) return;
+            // Schedule the next idle prefetch with snappy 350ms threshold
+            this._scheduleHomeIdlePrefetch(350);
+        };
+
+        if (wait > 0) {
+            // Hold the task back until the previous batch has fully settled
+            log.debug(`Deferring next home batch by ${Math.round(wait)}ms`);
+            this._homeIdlePrefetchTimer = setTimeout(registerNext, wait);
+        } else {
+            registerNext();
+        }
+    }
+
+    /**
+     * Proactively prefetches media data over the network for upcoming deferred descriptors
+     * without blocking the UI thread or touching the DOM.
+     *
+     * Staggers HTTP calls by 150ms to keep connection pools balanced while ensuring items
+     * are already in memory before the user scrolls down.
+     *
+     * @param {number} [delay=300] - Initial delay before starting prefetch
+     * @private
+     */
+    _scheduleDeferredNetworkPrefetch(delay = 300) {
+        if (this._networkPrefetchTimer) {
+            clearTimeout(this._networkPrefetchTimer);
+            this._networkPrefetchTimer = null;
+        }
+
+        this._networkPrefetchTimer = setTimeout(() => {
+            this._networkPrefetchTimer = null;
+            if (!this._isMounted || this._nextDeferredDescIndex >= this._deferredDescriptors.length) {
+                return;
             }
+
+            // Cancel any pending staggered timers from a previous round
+            if (this._networkPrefetchStaggerTimers && this._networkPrefetchStaggerTimers.length > 0) {
+                for (let i = 0; i < this._networkPrefetchStaggerTimers.length; i++) {
+                    clearTimeout(this._networkPrefetchStaggerTimers[i]);
+                }
+                this._networkPrefetchStaggerTimers = [];
+            }
+
+            const start = this._nextDeferredDescIndex;
+            const count = Math.min(4, this._deferredDescriptors.length - start);
+            const lookahead = this._deferredDescriptors.slice(start, start + count);
+
+            lookahead.forEach((descriptor, idx) => {
+                const timer = setTimeout(() => {
+                    if (this._isMounted) {
+                        this._prefetchRow(descriptor);
+                    }
+                }, idx * 150);
+
+                if (this._networkPrefetchStaggerTimers) {
+                    this._networkPrefetchStaggerTimers.push(timer);
+                }
+            });
         }, delay);
+    }
+
+    /**
+     * Displays or clears a loading indicator at the bottom scroll sentinel.
+     * Provides visual feedback when user navigates to the bottom boundary.
+     *
+     * @param {boolean} loading - Whether to show the loading indicator
+     * @private
+     */
+    _setSentinelLoading(loading) {
+        const sentinel = this.$('#home-rows-sentinel');
+        if (!sentinel) return;
+
+        if (loading) {
+            sentinel.innerHTML =
+                '<div class="home-sentinel-loader" style="display:flex;align-items:center;justify-content:center;padding:20px 0;width:100%;">' +
+                '<div class="loading-spinner-small"></div>' +
+                '</div>';
+        } else {
+            sentinel.innerHTML = '';
+        }
+    }
+
+    /**
+     * Handles boundary D-pad Down navigation when the user is on the last visible row.
+     * If a batch is already loading, sets the _autoFocusOnLoad flag so focus advances
+     * immediately upon mount. If idle, kicks off the next batch with autofocus.
+     *
+     * @private
+     */
+    _handleBoundaryLeaveDown() {
+        if (this._nextDeferredDescIndex >= this._deferredDescriptors.length) {
+            return;
+        }
+
+        // Set autofocus flag and surface visual feedback
+        this._autoFocusOnLoad = true;
+        this._setSentinelLoading(true);
+
+        if (!this._isDeferredLoading) {
+            this._loadNextDeferredBatch(true);
+        }
     }
 
     /**
@@ -2096,6 +2957,7 @@ class HomePage extends Page {
      * @param {Array} items - Fetched media items
      */
     _renderRow(descriptor, items) {
+        if (typeof markPerfOperation === 'function') markPerfOperation('HomePage._renderRow');
         const container = this.$('#home-rows');
         if (!container) return;
 
@@ -2386,13 +3248,15 @@ class HomePage extends Page {
                     );
                 }
 
+                // Resolve the restoration target BEFORE scrolling or applying .focused
+                let focusTargetCard = null;
+                let focusRowId = null;
+
                 if (savedCard) {
-                    // Card is in the DOM — focus it directly
                     const rowEntry = this._getRowEntryForCard(savedCard);
                     if (rowEntry) {
-                        this.setActiveSection(`home-row-${rowEntry.descriptor.id}`, false);
-                        focusManager.focusElement(savedCard, { instantScroll: true });
-                        restoredFocus = true;
+                        focusTargetCard = savedCard;
+                        focusRowId = rowEntry.descriptor.id;
                     }
                 } else if (targetRowId) {
                     // Card was virtualized out — restore via index lookup
@@ -2400,9 +3264,8 @@ class HomePage extends Page {
                     if (rowEntry && rowEntry.virtualRow) {
                         const node = rowEntry.virtualRow.ensureItemRendered(targetId);
                         if (node) {
-                            this.setActiveSection(`home-row-${targetRowId}`, false);
-                            focusManager.focusElement(node, { instantScroll: true });
-                            restoredFocus = true;
+                            focusTargetCard = node;
+                            focusRowId = targetRowId;
                         }
                     }
                 }
@@ -2412,21 +3275,29 @@ class HomePage extends Page {
                 state.delete('home:lastFocusedItemId');
 
                 // ====================================================================
-                // Restore any captured scroll offset from NavigationState.
+                // Restore captured scrollTop BEFORE focusElement() dirties .focused
                 // ====================================================================
-                // Since we nullified this._pendingNavState synchronously above,
-                // restoreScrollFocusWhenReady() at the end of the pipeline is safely a no-op.
-                //
-                // We delegate this scroll positioning to ScrollController.smoothScrollTo
-                // with duration 0. This guarantees that if the user has GPU scroll mode
-                // enabled, we snap the translate3d transform of .vertical-scroll-track
-                // instead of corrupting the layout by writing to scrollTop directly.
+                // Snapping vertical scroll first ensures ScrollController reads clean
+                // layout metrics while passing skipVerticalScroll: true to focusElement()
+                // preserves pendingNav.scrollTop and performs horizontal centering only.
+                // Since this._pendingNavState was cleared above, restoreScrollFocusWhenReady()
+                // remains a no-op later in the pipeline.
                 // ====================================================================
-                if (restoredFocus && pendingNav) {
-                    const scrollContainer = this.$('.page-content');
-                    if (scrollContainer && pendingNav.scrollTop > 0) {
-                        scrollController.smoothScrollTo(scrollContainer, pendingNav.scrollTop, 0, 'vertical');
+                if (focusTargetCard && focusRowId) {
+                    const hasSavedScroll = Boolean(pendingNav && pendingNav.scrollTop > 0);
+                    if (hasSavedScroll) {
+                        const scrollContainer = this.$('.page-content');
+                        if (scrollContainer) {
+                            scrollController.smoothScrollTo(scrollContainer, pendingNav.scrollTop, 0, 'vertical');
+                        }
                     }
+
+                    this.setActiveSection(`home-row-${focusRowId}`, false);
+                    focusManager.focusElement(focusTargetCard, {
+                        instantScroll: true,
+                        skipVerticalScroll: hasSavedScroll
+                    });
+                    restoredFocus = true;
                 }
             } else if (storage.getItem('pref:disableFocusRestore') === 'true') {
                 // Clean up any stale saved state from before the toggle was turned on
@@ -2532,6 +3403,12 @@ class HomePage extends Page {
                 });
             }
 
+            // Home Screen Sections Discover / Upcoming cards are not library items
+            if (isHssPseudoId(card.dataset.itemId)) {
+                this._activateHssCard(card);
+                return;
+            }
+
             // Navigate based on context type
             const ctxType = card.dataset.contextType;
             if (ctxType === 'library') {
@@ -2557,8 +3434,8 @@ class HomePage extends Page {
             }
         };
 
-        // Bind both events for parity with Sidebar.js snappy behavior
-        container.addEventListener('mousedown', handleActivate);
+        // Activate on click only (not mousedown) so drag-scrolling and long-press
+        // hold gestures on media cards can resolve before navigation fires.
         container.addEventListener('click', handleActivate);
 
         // ── FocusIn → Sync VirtualCardRow index & lookahead prefetch ──────────
@@ -2636,6 +3513,8 @@ class HomePage extends Page {
         // page — neither is directly playable, so let the Play key fall through.
         if (contextType === 'library') return;
         if (['Person', 'MusicArtist', 'Artist', 'AlbumArtist'].includes(type)) return;
+        // Home Screen Sections Discover / Upcoming cards have no playable item
+        if (isHssPseudoId(itemId)) return;
 
         // Persist focus for back-nav restoration, mirroring handleActivate().
         if (storage.getItem('pref:disableFocusRestore') !== 'true') {
@@ -2706,11 +3585,9 @@ class HomePage extends Page {
                 config.leaveDown = sId(nextEl);
             } else if (hasDeferredRows) {
                 // Last visible row but the deferred queue still has content —
-                // hook Down to pull (and auto-focus) the next lazy batch.
+                // hook Down to trigger boundary loading and auto-focus the next batch.
                 config.leaveDown = () => {
-                    // Load the next batch and auto-focus its first row so the cursor
-                    // lands naturally on new content instead of staying frozen.
-                    this._loadNextDeferredBatch(true);
+                    this._handleBoundaryLeaveDown();
                     return false; // Tell FocusManager we handled navigation ourselves
                 };
             } else {
@@ -2732,8 +3609,7 @@ class HomePage extends Page {
         if (topRow) {
             const topRowId = topRow.getAttribute('data-row-id');
             const topRowConfig = focusManager.getSectionConfig(`home-row-${topRowId}`);
-            const hasHero =
-                storage.getItem('pref:heroCarousel') !== 'false' && focusManager.getSectionConfig('home-hero');
+            const hasHero = layoutManager.isHeroCarouselEnabled() && focusManager.getSectionConfig('home-hero');
 
             // Wire the topmost row to navigate Up into the hero section
             if (topRowConfig) {
@@ -2815,6 +3691,7 @@ class HomePage extends Page {
         placeholder.innerHTML = `
             <div id="hero-carousel-container" 
                  class="hero-carousel-container ${carouselStyle} ${isCompact ? 'compact' : ''} skeleton focusable" 
+                 data-focus-class="hero-focused"
                  tabindex="0">
                 <div class="hero-carousel">
                     <div class="hero-carousel-track">
@@ -2932,29 +3809,16 @@ class HomePage extends Page {
                 return;
             }
 
-            // 1. Enrich with MDBList Metadata if enabled
-            if (storage.getItem('pref:heroCarouselMdbList') !== 'false' && pluginManager.isEnabled('mdblist-ratings')) {
-                const mdblist = pluginManager.getPlugin('mdblist-ratings');
-                if (mdblist && mdblist.plugin) {
-                    log.info('Enriching hero items with MDBList data...');
-                    try {
-                        await Promise.all(
-                            items.map(async (item) => {
-                                // Fetch and attach to the item object
-                                // Note: We prioritize item.ProviderIds.Imdb if present to avoid extra API calls.
-                                // We pass false for includeAwards to optimize for carousel performance.
-                                const imdbId = item.ProviderIds?.Imdb || item.ProviderIds?.imdb;
-                                item._mdbMetadata = await mdblist.plugin.getItemMetadata(item.Id, imdbId, false);
-                            })
-                        );
-                    } catch (err) {
-                        log.warn('Enriching hero items failed, continuing with partial data', err);
-                    }
-                }
-            }
-
-            // 2. Initialize the carousel component
+            // 1. Initialize the carousel component first so the active slide mounts immediately
             this._hero = new HeroCarousel({ items });
+
+            // 2. Enrich with MDBList Metadata in the background. If plugins are already
+            //    loaded, start staggered enrichment immediately; otherwise wait for ready.
+            if (pluginManager.isReady) {
+                this._enrichHeroItemsWithMdbList(items).catch((err) => log.warn('Hero MDBList enrichment error', err));
+            } else {
+                this._scheduleHeroMdbEnrichment(items);
+            }
 
             const placeholder = this.$('#home-hero-placeholder');
             if (placeholder) {
@@ -3028,6 +3892,66 @@ class HomePage extends Page {
         if (!sectionEl) return null;
         const rowId = sectionEl.getAttribute('data-row-id');
         return this._rowRegistry.get(rowId) || null;
+    }
+
+    // =========================================================================
+    // Home Screen Sections (server plugin)
+    // =========================================================================
+
+    /**
+     * Returns the Home Screen Sections provider for this page instance.
+     * @returns {Object}
+     * @private
+     */
+    _getHssProvider() {
+        if (!this._hssProvider) {
+            this._hssProvider = createAppHomeScreenSectionsProvider();
+        }
+        return this._hssProvider;
+    }
+
+    /**
+     * Loads the Home Screen Sections list when the feature is enabled.
+     * Never rejects: any failure yields an empty list so Home renders as usual.
+     * @returns {Promise<Array<Object>>}
+     * @private
+     */
+    async _loadHomeScreenSections() {
+        if (!isHomeScreenSectionsEnabled(storage)) return [];
+        try {
+            const sections = await this._getHssProvider().loadSections();
+            saveSectionList(storage, sections);
+            return sections;
+        } catch (err) {
+            log.warn('Home Screen Sections unavailable', err);
+            return [];
+        }
+    }
+
+    /**
+     * Handles OK / click on a Home Screen Sections pseudo card. Discover cards
+     * open the Seerr details page when Seerr is still available; Upcoming cards
+     * are display-only. Neither case surfaces an error to the user.
+     * @param {HTMLElement} card
+     * @private
+     */
+    async _activateHssCard(card) {
+        try {
+            const entry = this._getRowEntryForCard(card);
+            const items = (entry && entry.virtualRow && entry.virtualRow.items) || [];
+            const item = items.find((i) => i && i.Id === card.dataset.itemId);
+            const link = item && item._hssSeerr;
+            if (!link) return;
+
+            if (!(await isSeerrAvailable())) {
+                log.info('Seerr is not available; ignoring Home Screen Sections Discover card');
+                return;
+            }
+            if (!this._isMounted) return;
+            router.navigate(`/seerr/${link.mediaType}/${link.tmdbId}`);
+        } catch (err) {
+            log.warn('Could not open Home Screen Sections card', err);
+        }
     }
 
     // =========================================================================
@@ -3174,7 +4098,7 @@ class HomePage extends Page {
         } else {
             sizeType = 'poster';
         }
-        const { maxWidth, quality } = imageService.getParams(sizeType, descriptor.contextType);
+        const { maxWidth, maxHeight, quality } = imageService.getParams(sizeType, descriptor.contextType);
 
         // VirtualCardRow already eagerly initiates loads for the first visibleCount cards.
         // To avoid duplicate network requests and connection pool starvation on Tizen,
@@ -3192,20 +4116,43 @@ class HomePage extends Page {
             if (isLandscape) {
                 // Landscape priority: Thumb → Backdrop → SeriesThumb → Primary
                 if (item.ImageTags?.Thumb) {
-                    url = api.getImageUrl(itemId, 'Thumb', { maxWidth, quality, tag: item.ImageTags.Thumb });
+                    url = api.getImageUrl(itemId, 'Thumb', { maxWidth, maxHeight, quality, tag: item.ImageTags.Thumb });
                 } else if (item.BackdropImageTags?.length > 0) {
-                    url = api.getImageUrl(itemId, 'Backdrop', { maxWidth, quality });
+                    url = api.getImageUrl(itemId, 'Backdrop', { maxWidth, maxHeight, quality });
                 } else if (item.SeriesId && item.SeriesThumbImageTag) {
-                    url = api.getImageUrl(item.SeriesId, 'Thumb', { maxWidth, quality, tag: item.SeriesThumbImageTag });
+                    url = api.getImageUrl(item.SeriesId, 'Thumb', {
+                        maxWidth,
+                        maxHeight,
+                        quality,
+                        tag: item.SeriesThumbImageTag
+                    });
                 } else if (item.ImageTags?.Primary) {
-                    url = api.getImageUrl(itemId, 'Primary', { maxWidth, quality, tag: item.ImageTags.Primary });
+                    url = api.getImageUrl(itemId, 'Primary', {
+                        maxWidth,
+                        maxHeight,
+                        quality,
+                        tag: item.ImageTags.Primary
+                    });
+                } else if (item.SeriesId) {
+                    // Fallback to parent series primary poster if no episode or landscape thumbnail exists
+                    url = api.getImageUrl(item.SeriesId, 'Primary', {
+                        maxWidth,
+                        maxHeight,
+                        quality,
+                        ...(item.SeriesPrimaryImageTag ? { tag: item.SeriesPrimaryImageTag } : {})
+                    });
                 }
             } else {
                 // Portrait priority: Item Primary → Series Primary
                 if (item.ImageTags?.Primary) {
-                    url = api.getImageUrl(itemId, 'Primary', { maxWidth, quality, tag: item.ImageTags.Primary });
+                    url = api.getImageUrl(itemId, 'Primary', {
+                        maxWidth,
+                        maxHeight,
+                        quality,
+                        tag: item.ImageTags.Primary
+                    });
                 } else if (item.SeriesId) {
-                    url = api.getImageUrl(item.SeriesId, 'Primary', { maxWidth, quality });
+                    url = api.getImageUrl(item.SeriesId, 'Primary', { maxWidth, maxHeight, quality });
                 }
             }
 
@@ -3350,7 +4297,7 @@ class HomePage extends Page {
                     }
 
                     if (items && items.length > 0) {
-                        const { maxWidth, quality } = imageService.getParams('card-backdrop');
+                        const { maxWidth, maxHeight, quality } = imageService.getParams('card-backdrop');
                         let resolvedUrl = null;
 
                         // Iterate candidates until we find a usable image URL
@@ -3360,18 +4307,21 @@ class HomePage extends Page {
                                 if (item.ImageTags?.Primary) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Primary', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.ImageTags.Primary
                                     });
                                 } else if (item.ImageTags?.Thumb) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Thumb', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.ImageTags.Thumb
                                     });
                                 } else if (item.BackdropImageTags?.length > 0) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Backdrop', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.BackdropImageTags[0]
                                     });
@@ -3381,18 +4331,21 @@ class HomePage extends Page {
                                 if (item.ImageTags?.Primary) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Primary', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.ImageTags.Primary
                                     });
                                 } else if (item.ImageTags?.Thumb) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Thumb', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.ImageTags.Thumb
                                     });
                                 } else if (item.BackdropImageTags?.length > 0) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Backdrop', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.BackdropImageTags[0]
                                     });
@@ -3402,18 +4355,21 @@ class HomePage extends Page {
                                 if (item.ImageTags?.Primary) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Primary', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.ImageTags.Primary
                                     });
                                 } else if (item.ImageTags?.Thumb) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Thumb', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.ImageTags.Thumb
                                     });
                                 } else if (item.BackdropImageTags?.length > 0) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Backdrop', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.BackdropImageTags[0]
                                     });
@@ -3427,12 +4383,14 @@ class HomePage extends Page {
                                 if (item.ImageTags?.Primary) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Primary', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.ImageTags.Primary
                                     });
                                 } else if (item.ImageTags?.Thumb) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Thumb', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.ImageTags.Thumb
                                     });
@@ -3442,18 +4400,21 @@ class HomePage extends Page {
                                 if (item.BackdropImageTags?.length > 0) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Backdrop', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.BackdropImageTags[0]
                                     });
                                 } else if (item.ImageTags?.Thumb) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Thumb', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.ImageTags.Thumb
                                     });
                                 } else if (item.ImageTags?.Primary) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Primary', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.ImageTags.Primary
                                     });
@@ -3516,18 +4477,21 @@ class HomePage extends Page {
                                 if (item.BackdropImageTags?.length > 0) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Backdrop', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.BackdropImageTags[0]
                                     });
                                 } else if (item.ImageTags?.Primary) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Primary', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.ImageTags.Primary
                                     });
                                 } else if (item.ImageTags?.Thumb) {
                                     resolvedUrl = api.getImageUrl(item.Id, 'Thumb', {
                                         maxWidth,
+                                        maxHeight,
                                         quality,
                                         tag: item.ImageTags.Thumb
                                     });
@@ -3598,6 +4562,29 @@ class HomePage extends Page {
     // =========================================================================
 
     /**
+     * =========================================================================
+     * Hide Played in Recently Added Resolver
+     * =========================================================================
+     * Resolves whether played content should be hidden from Recently Added rows.
+     * Evaluates local storage preference first, then falls back to server
+     * UserConfiguration.HidePlayedInLatest so server-configured state is honored.
+     *
+     * @returns {boolean} True if played items must be hidden from latest rows
+     * @private
+     */
+    _shouldHidePlayedInLatest() {
+        // Check for an explicit local preference override in storage
+        const stored = storage.getItem('pref:hidePlayedInLatest');
+        if (stored !== null && stored !== undefined) {
+            return stored === 'true';
+        }
+
+        // Fall back to authoritative server user configuration
+        const user = auth.getCurrentUser();
+        return Boolean(user?.Configuration?.HidePlayedInLatest);
+    }
+
+    /**
      * Returns the cached homepage data if it exists and hasn't expired.
      * @returns {Object|null} Cache object or null
      */
@@ -3624,7 +4611,20 @@ class HomePage extends Page {
             return null;
         }
 
+        // Invalidate if the user changed the hide played in latest preference
+        const currentHidePlayed = this._shouldHidePlayedInLatest();
+        if (cache.hidePlayedInLatest !== undefined && cache.hidePlayedInLatest !== currentHidePlayed) {
+            state.delete('home:pageCache');
+            return null;
+        }
+
         if (Date.now() - cache.timestamp > PAGE_CACHE_TTL) {
+            state.delete('home:pageCache');
+            return null;
+        }
+
+        // Invalidate when the Home Screen Sections plugin was switched on or off since caching
+        if (!!cache.hssEnabled !== isHomeScreenSectionsEnabled(storage)) {
             state.delete('home:pageCache');
             return null;
         }
@@ -3648,6 +4648,91 @@ class HomePage extends Page {
                 if (url) lib._dynamicThumbUrl = url;
             }
         }
+    }
+
+    /**
+     * Attaches MDBList ratings to hero items (mutates items in place).
+     * No-op when the MDBList plugin or the hero ratings preference is disabled.
+     *
+     * @param {Array} items - Hero carousel items
+     * @returns {Promise<boolean>} True if enrichment ran
+     * @private
+     */
+    async _enrichHeroItemsWithMdbList(items) {
+        if (!items || items.length === 0) return false;
+        if (storage.getItem('pref:heroCarouselMdbList') === 'false') return false;
+        if (!pluginManager.isEnabled('mdblist-ratings')) return false;
+        const mdblist = pluginManager.getPlugin('mdblist-ratings');
+        if (!mdblist || !mdblist.plugin) return false;
+
+        // Skip immediately if the plugin's server endpoints were flagged as unavailable
+        if (mdblist.plugin._isServerAvailable === false) {
+            log.info('MDBList server plugin capability unavailable for this session; skipping hero enrichment.');
+            return false;
+        }
+
+        log.info('Enriching hero items with MDBList data (staggered)...');
+        try {
+            const enrichItem = async (item, index) => {
+                if (!item || item._mdbMetadata || mdblist.plugin._isServerAvailable === false) return;
+                // Prefer ProviderIds.Imdb and pass the item to avoid extra API calls; skip awards for carousel performance
+                const imdbId = item.ProviderIds?.Imdb || item.ProviderIds?.imdb;
+                const meta = await mdblist.plugin.getItemMetadata(item.Id, imdbId, false, item);
+                if (meta) {
+                    item._mdbMetadata = meta;
+                    // Update the slide's meta row whether or not it is showing: slides are built
+                    // once, so a slide that was not active when its ratings arrived never got them
+                    if (this._hero && typeof this._hero.updateSlideMeta === 'function') {
+                        this._hero.updateSlideMeta(index);
+                    }
+                }
+            };
+
+            // Enrich the active hero slide (index 0) first
+            await enrichItem(items[0], 0);
+
+            // Stagger remaining slides (1..N) with delays between requests
+            if (items.length > 1) {
+                const enrichRemaining = async () => {
+                    for (let i = 1; i < items.length; i++) {
+                        if (!this._isMounted || mdblist.plugin._isServerAvailable === false) break;
+
+                        // Pause the staggered loop whenever user is actively pressing keys or scrolling
+                        const isScrolling =
+                            (scrollController && scrollController.isAnimating) ||
+                            (typeof window !== 'undefined' &&
+                                window.__scrollController &&
+                                window.__scrollController.isAnimating);
+                        const isUserActive = !idleGate.isBootLocked() && idleGate.isUserActive(2000);
+                        if (isScrolling || isUserActive) {
+                            await new Promise((resolve) => idleGate.runWhenIdle(resolve, 2000, 0));
+                        } else {
+                            await new Promise((resolve) => setTimeout(resolve, 350));
+                        }
+
+                        if (!this._isMounted || mdblist.plugin._isServerAvailable === false) break;
+                        await enrichItem(items[i], i);
+                    }
+                };
+                enrichRemaining().catch((err) => log.warn('Staggered hero MDBList enrichment error', err));
+            }
+        } catch (err) {
+            log.warn('Enriching hero items failed, continuing with partial data', err);
+        }
+        return true;
+    }
+
+    /**
+     * Waits for the plugin system and enriches hero items with MDBList ratings.
+     *
+     * @param {Array} items - Items backing the current hero carousel
+     * @private
+     */
+    _scheduleHeroMdbEnrichment(items) {
+        pluginManager
+            .whenReady()
+            .then(() => this._enrichHeroItemsWithMdbList(items))
+            .catch((err) => log.warn('Deferred hero MDBList enrichment failed', err));
     }
 
     /**
@@ -3726,14 +4811,67 @@ class HomePage extends Page {
      * Replaces each descriptor's fetchFn to return cached items instantly.
      * @param {RowDescriptor[]} descriptors
      * @param {Object<string, Array>} rowCache - Row ID -> items map
+     * @param {Object<string, string>} [rowTitles] - Row ID -> title for rows whose title is resolved while fetching
      */
-    _applyCachedRowData(descriptors, rowCache) {
+    _applyCachedRowData(descriptors, rowCache, rowTitles) {
         for (const desc of descriptors) {
             const cachedItems = rowCache[desc.id];
             if (cachedItems) {
+                // Mark as already resolved in memory so Step 5 mounts cached rows eagerly.
+                desc._hasCachedData = true;
                 desc.fetchFn = () => Promise.resolve(cachedItems);
+                if (rowTitles && rowTitles[desc.id]) desc.title = rowTitles[desc.id];
             }
         }
+    }
+
+    /**
+     * Returns true when a row descriptor's data is already resolved in memory
+     * (page cache restore, batch /Litefin/Items/Latest pre-fetch, in-memory library list,
+     * or boot-prefetched Continue Watching / Next Up) so mounting it before splash
+     * dismissal avoids late mid-scroll DOM insertion without extra network stalls.
+     *
+     * @param {RowDescriptor} descriptor - Row descriptor to inspect
+     * @returns {boolean}
+     * @private
+     */
+    _isDescriptorEagerReady(descriptor) {
+        if (!descriptor) return false;
+        if (descriptor._hasCachedData || Array.isArray(descriptor._preFetchedItems)) {
+            return true;
+        }
+        return descriptor.id === 'my-media' || descriptor.id === 'resume' || descriptor.id === 'next-up';
+    }
+
+    /**
+     * Computes how many leading descriptors to mount eagerly before hiding splash.
+     * Covers EAGER_ROW_COUNT (6), expands across pre-fetched/in-memory rows up to
+     * EAGER_PREFETCH_CAP (10) without letting an un-cached row block subsequent
+     * in-memory rows, and honors any saved focus restoration target.
+     *
+     * @param {RowDescriptor[]} descriptors - Ordered list of home row descriptors
+     * @param {number} targetIndex - Index of focus restoration target, or -1
+     * @returns {number} Number of leading descriptors to mount eagerly
+     * @private
+     */
+    _resolveEagerRowCount(descriptors, targetIndex) {
+        let eagerCount = Math.min(EAGER_ROW_COUNT, descriptors.length);
+        const prefetchCap = Math.min(EAGER_PREFETCH_CAP, descriptors.length);
+
+        // Scan up to prefetchCap: if any row is eager-ready (e.g. pre-fetched
+        // /Litefin/Items/Latest rows or cached data), expand eagerCount to cover it
+        // so an earlier un-cached row never blocks in-memory rows from mounting eagerly.
+        for (let i = eagerCount; i < prefetchCap; i++) {
+            if (this._isDescriptorEagerReady(descriptors[i])) {
+                eagerCount = i + 1;
+            }
+        }
+
+        if (targetIndex !== -1 && targetIndex >= eagerCount) {
+            eagerCount = targetIndex + 1;
+        }
+
+        return eagerCount;
     }
 
     /**
@@ -3780,7 +4918,10 @@ class HomePage extends Page {
      */
     _savePageCache() {
         // Respect user preference
-        if (storage.getItem('pref:homeScreenCache') === 'false') return;
+        if (storage.getItem('pref:homeScreenCache') === 'false') {
+            log.debug('Skipping _savePageCache: pref:homeScreenCache is disabled');
+            return;
+        }
 
         // If playback stopped within the last few seconds, avoid storing transitional
         // row data in the 24-hour page cache before the server fully settles.
@@ -3791,9 +4932,12 @@ class HomePage extends Page {
         }
 
         const rows = {};
+        const rowTitles = {};
         for (const [id, entry] of this._rowRegistry) {
             if (entry.virtualRow && entry.virtualRow.items && entry.virtualRow.items.length > 0) {
                 rows[id] = entry.virtualRow.items;
+                // Recommendation titles name the chosen source, which is only known after the fetch.
+                if (isRecommendationRowId(id)) rowTitles[id] = entry.descriptor.title;
             }
         }
 
@@ -3811,11 +4955,18 @@ class HomePage extends Page {
         // Track active homeRowLimit in snapshot so any future change automatically triggers invalidation
         const homeRowLimit = parseInt(storage.getItem('pref:homeRowsLimit') || 12, 10);
 
+        // Snapshot current hidePlayedInLatest state so changes invalidate the page cache
+        const hidePlayedInLatest = this._shouldHidePlayedInLatest();
+
         state.set('home:pageCache', {
             libraries: this._libraries,
             thumbUrls,
             rows,
+            rowTitles,
             heroItems,
+            hssSections: this._hssSections,
+            hssEnabled: isHomeScreenSectionsEnabled(storage),
+            hidePlayedInLatest,
             homeRowLimit,
             serverUrl: api._serverUrl,
             userId: api._userId,
@@ -3823,6 +4974,16 @@ class HomePage extends Page {
         });
 
         log.info('Homepage data cached for instant back-navigation');
+        this._wasPageCached = true;
+    }
+
+    /**
+     * Serializes and caches homepage state for instant back-navigation.
+     * Alias for _savePageCache().
+     * @private
+     */
+    _cacheHomeState() {
+        return this._savePageCache();
     }
 
     // =========================================================================

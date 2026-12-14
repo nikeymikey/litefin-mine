@@ -47,6 +47,7 @@ import { pluginManager } from '../plugins/PluginManager.js';
 import { platformInfo } from '../utils/PlatformInfo.js';
 import { webosAdapter } from '../webos/WebOSAdapter.js';
 import { androidAdapter } from '../android/AndroidAdapter.js';
+import { tizenAdapter } from '../tizen/TizenAdapter.js';
 import { syncPlayManager } from '../core/syncplay/SyncPlayManager.js';
 import { globalClock } from '../ui/GlobalClock.js';
 import { osdIcons } from '../utils/Icons.js';
@@ -242,8 +243,11 @@ class PlayerPage extends Page {
                 <!-- Primary Subtitle Overlay (Bottom standard default) -->
                 <div id="subtitle-overlay" class="subtitle-overlay pos-bottom"></div>
 
-                <!-- Secondary Subtitle Overlay (Top standard default) -->
-                <!-- Positioned via CSS .subtitle-overlay.secondary (top: 10%) -->
+                <!-- Primary Top Subtitle Overlay (Top-positioned signs and cues) -->
+                <div id="subtitle-top-overlay" class="subtitle-overlay pos-top hidden"></div>
+
+                <!-- Secondary Subtitle Overlay (Top standard default, anchored from bottom) -->
+                <!-- Positioned via CSS .subtitle-overlay.secondary (bottom: 80%) -->
                 <!-- Styles are inherited from primary, only size/position are independent -->
                 <div id="secondary-subtitle-overlay" class="subtitle-overlay secondary pos-top hidden"></div>
 
@@ -494,13 +498,18 @@ class PlayerPage extends Page {
                 this._item = queueItem;
             }
 
-            // Reconcile this._item with authoritative client stop state if server UserData is stale
+            // Reconcile this._item with authoritative client stop state if server UserData is stale.
+            // When playing under Ghost Mode, bypass stop state reconciliation to avoid inheriting
+            // temporary client progress into a private session.
             const lastStopped =
                 state.get(`playback:lastStopped:${this._item.Id}`) ||
                 state.get('playback:lastStoppedMap')?.[this._item.Id] ||
-                (state.get('playback:lastStopped')?.itemId === this._item.Id ? state.get('playback:lastStopped') : null);
+                (state.get('playback:lastStopped')?.itemId === this._item.Id
+                    ? state.get('playback:lastStopped')
+                    : null);
 
-            if (lastStopped && Date.now() - lastStopped.timestamp < 900000) {
+            // Reconcile only for standard non-ghost playback sessions within the 15-minute validity window
+            if (!this._isGhostMode && lastStopped && Date.now() - lastStopped.timestamp < 900000) {
                 this._item.UserData = this._item.UserData || {};
                 if (lastStopped.isNearComplete) {
                     this._item.UserData.Played = true;
@@ -1890,7 +1899,8 @@ class PlayerPage extends Page {
                 mediaSourceId: preSelectedMediaSourceId || mediaSource?.Id,
                 audioStreamIndex: savedAudioIndex,
                 subtitleStreamIndex: savedSubtitleIndex,
-                autoPlay: syncPlayManager.wantsAutoPlay()
+                autoPlay: syncPlayManager.wantsAutoPlay(),
+                playbackSpeed: this._getStartSpeed(item)
             };
 
             // ----------------------------------------------------------------
@@ -1922,7 +1932,8 @@ class PlayerPage extends Page {
                         mediaSourceId: mediaSource?.Id,
                         audioStreamIndex: savedAudioIndex,
                         subtitleStreamIndex: savedSubtitleIndex,
-                        autoPlay: syncPlayManager.wantsAutoPlay()
+                        autoPlay: syncPlayManager.wantsAutoPlay(),
+                        playbackSpeed: this._getStartSpeed(item)
                     })) === false;
             } else {
                 /*
@@ -2440,6 +2451,19 @@ class PlayerPage extends Page {
     }
 
     /**
+     * Speed to start an item at: the remembered speed when the setting covers it
+     * and this backend can play it, otherwise 1x. SyncPlay groups always start at 1x.
+     * @param {Object} item - Jellyfin item about to play
+     * @returns {number}
+     */
+    _getStartSpeed(item) {
+        if (syncPlayManager.isEnabled) return 1;
+        const speed = PlayerSettings.getRememberedSpeed(item, api.userId);
+        if (speed !== 1 && this._player?.isPlaybackSpeedSupported?.(speed) === false) return 1;
+        return speed;
+    }
+
+    /**
      * Check if running on Tizen platform
      */
     _isTizen() {
@@ -2546,7 +2570,7 @@ class PlayerPage extends Page {
         this._pauseReportTimer = setInterval(() => {
             if (this._isPaused && this._hasReportedStart && !this._isExiting) {
                 log.info('[Pause Heartbeat] Reporting progress while paused to preserve transcode session');
-                this._reportPlaybackProgress('pause');
+                this._reportPlaybackProgress('pause_heartbeat');
             }
         }, 10000);
     }
@@ -3275,37 +3299,29 @@ class PlayerPage extends Page {
             log.warn('[PlaybackWatchdog] Buffering stalled for 3.5s, checking network health...');
 
             // ----------------------------------------------------------------
-            // 1. Explicit OS/Browser Offline Verification
-            // ----------------------------------------------------------------
-            // Check if the TV browser engine reports that network is truly down.
-            // Notice: We specifically avoid checking WebSocket connectivity here
-            // because HTTP/HTTPS video delivery runs completely out-of-band.
-            const isNavigatorOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-
-            if (isNavigatorOffline) {
-                log.warn('[PlaybackWatchdog] Offline status confirmed during stall. Starting auto-recovery.');
-                this._startAutoRecovery({
-                    isNetworkError: true,
-                    message: 'Playback stalled while offline'
-                });
-                return;
-            }
-
-            // ----------------------------------------------------------------
-            // 2. Real HTTP Connectivity Probe to Jellyfin Server
+            // Real HTTP Connectivity Probe to Jellyfin Server
             // ----------------------------------------------------------------
             // Perform an active, lightweight HTTP ping directly against the Jellyfin
             // server. If the server answers, we know the pipe is open and the stall
             // is merely a standard buffer fetch in progress.
+            // Note: navigator.onLine is deliberately avoided here because embedded
+            // TV browser engines (such as WebOS WAM and Tizen) frequently report false
+            // even while actively connected and streaming over LAN/WAN.
             try {
+                // Initialize abort controller with 2.5s timeout for fast response
                 const controller = new AbortController();
                 const timeoutId = setTimeout(() => controller.abort(), 2500);
                 const pingUrl = `${api.serverUrl}/System/Ping`;
-                // Attach configured custom reverse proxy headers (e.g. Cloudflare Service Tokens)
+
+                // Attach configured custom reverse proxy headers if defined
                 const pingHeaders =
-                    typeof customHeaders !== 'undefined' && customHeaders && typeof customHeaders.getHeadersForUrl === 'function'
+                    typeof customHeaders !== 'undefined' &&
+                    customHeaders &&
+                    typeof customHeaders.getHeadersForUrl === 'function'
                         ? customHeaders.getHeadersForUrl(pingUrl, api.serverUrl)
                         : {};
+
+                // Execute lightweight GET request directly to server ping endpoint
                 const response = await fetch(pingUrl, {
                     method: 'GET',
                     headers: pingHeaders,
@@ -3314,11 +3330,13 @@ class PlayerPage extends Page {
                 });
                 clearTimeout(timeoutId);
 
+                // Check for successful HTTP status code
                 if (!response.ok) {
                     throw new Error(`HTTP ${response.status}`);
                 }
                 log.info('[PlaybackWatchdog] Server ping succeeded during stall; waiting for stream buffer to resume.');
             } catch (err) {
+                // Handle ping failure or network timeout
                 log.warn('[PlaybackWatchdog] Server ping check failed during stall:', err.message);
                 if (!this._isAutoRecovering && !this._isPaused && !this._isExiting) {
                     this._startAutoRecovery({
@@ -3351,7 +3369,7 @@ class PlayerPage extends Page {
      * ========================================================================
      * @private
      */
-    _handleNetworkOffline() {
+    async _handleNetworkOffline() {
         log.warn('[AutoRecovery] Network offline event detected from window.offline');
         const currentPosTicks = this._player?.getCurrentPositionTicks?.() || this._resumePosition || 0;
 
@@ -3362,11 +3380,54 @@ class PlayerPage extends Page {
             !this._isExiting &&
             (this._hasReportedStart || currentPosTicks > 0)
         ) {
-            log.info('[AutoRecovery] Engaging immediate auto-recovery from network loss event');
-            this._startAutoRecovery({
-                isNetworkError: true,
-                message: 'Network offline'
-            });
+            // ----------------------------------------------------------------
+            // Active Server Probe Prior to Tear-Down
+            // ----------------------------------------------------------------
+            // A window 'offline' event can fire if external WAN connectivity drops,
+            // even while the local LAN connection to a local Jellyfin server is intact.
+            // Ping the server directly to verify if the stream endpoint is truly down.
+            try {
+                // Short 1.5-second timeout for quick probe
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 1500);
+                const pingUrl = `${api.serverUrl}/System/Ping`;
+
+                // Retrieve configured custom proxy headers if present
+                const pingHeaders =
+                    typeof customHeaders !== 'undefined' &&
+                    customHeaders &&
+                    typeof customHeaders.getHeadersForUrl === 'function'
+                        ? customHeaders.getHeadersForUrl(pingUrl, api.serverUrl)
+                        : {};
+
+                // Execute probe request
+                const res = await fetch(pingUrl, {
+                    method: 'GET',
+                    headers: pingHeaders,
+                    signal: controller.signal,
+                    cache: 'no-store'
+                });
+                clearTimeout(timeoutId);
+
+                // If server is reachable, do not interrupt active playback
+                if (res.ok) {
+                    log.info(
+                        '[AutoRecovery] Server is reachable despite window.offline event; keeping playback active.'
+                    );
+                    return;
+                }
+            } catch (e) {
+                // Connection failed - server is genuinely unreachable
+            }
+
+            // Engage auto-recovery if still unrecovered and playing
+            if (!this._isAutoRecovering && !this._isPaused && !this._isExiting) {
+                log.info('[AutoRecovery] Engaging immediate auto-recovery from network loss event');
+                this._startAutoRecovery({
+                    isNetworkError: true,
+                    message: 'Network offline'
+                });
+            }
         }
     }
 
@@ -3485,7 +3546,9 @@ class PlayerPage extends Page {
                 const pingUrl = `${api.serverUrl}/System/Ping`;
                 // Attach configured custom reverse proxy headers (e.g. Cloudflare Service Tokens)
                 const pingHeaders =
-                    typeof customHeaders !== 'undefined' && customHeaders && typeof customHeaders.getHeadersForUrl === 'function'
+                    typeof customHeaders !== 'undefined' &&
+                    customHeaders &&
+                    typeof customHeaders.getHeadersForUrl === 'function'
                         ? customHeaders.getHeadersForUrl(pingUrl, api.serverUrl)
                         : {};
                 const response = await fetch(pingUrl, {
@@ -3763,13 +3826,180 @@ class PlayerPage extends Page {
         }
     }
 
-    _onSubtitleChange(data) {
-        const overlay = document.getElementById('subtitle-overlay');
+    /**
+     * Renders an array of subtitle cues into a targeted DOM overlay container.
+     * When multiple cues are active concurrently, stacks each cue within a dedicated
+     * wrapper (.subtitle-cue) to prevent collisions and overlapping lines.
+     *
+     * @param {HTMLElement} overlay - DOM overlay element
+     * @param {Array<Object>} cues - Array of cue objects { text, position, ... }
+     * @param {boolean} isHdr - HDR media status for opacity selection
+     * @param {boolean} [isSecondary=false] - Whether rendering into secondary subtitle overlay
+     * @private
+     */
+    _renderCuesIntoOverlay(overlay, cues, isHdr, isSecondary = false) {
         if (!overlay) return;
+
+        // Clear and hide overlay if no cues are active
+        if (!cues || cues.length === 0) {
+            overlay.innerHTML = '';
+            overlay.classList.add('hidden');
+            return;
+        }
+
+        // Render stacked cues or single cue
+        if (cues.length === 1) {
+            overlay.innerHTML = `<span class="subtitle-line">${sanitizeSubtitleText(cues[0].text)}</span>`;
+        } else {
+            overlay.innerHTML = cues
+                .map(
+                    (c) =>
+                        `<div class="subtitle-cue"><span class="subtitle-line">${sanitizeSubtitleText(c.text)}</span></div>`
+                )
+                .join('');
+        }
+        overlay.classList.remove('hidden');
+
+        // Apply visual appearance styles (color, shadow, outline, opacity) to all rendered spans
+        const styles = isSecondary ? SubtitleStyles.getSecondaryTextStyles(isHdr) : SubtitleStyles.getTextStyles(isHdr);
+
+        const spans = overlay.querySelectorAll('.subtitle-line');
+        spans.forEach((span) => {
+            SubtitleStyles.applyStyles(span, styles);
+        });
+
+        // Ensure configured font is loaded, then re-apply styles upon resolution to guarantee repaint
+        const fontId = SubtitleStyles.getCurrentFontId();
+        if (fontId && !FontLoader.isFontLoaded(fontId) && !FontLoader.hasFontFailed(fontId)) {
+            FontLoader.loadFont(fontId).then((loaded) => {
+                if (loaded) {
+                    overlay.querySelectorAll('.subtitle-line').forEach((span) => {
+                        SubtitleStyles.applyStyles(span, styles);
+                    });
+                }
+            });
+        }
+    }
+
+    /**
+     * Dispatches active primary subtitle cues to the appropriate screen hemisphere overlay.
+     * Cues tagged for top placement (signs, {\an8}, VTT line:20%) render into #subtitle-top-overlay,
+     * while standard dialogue cues render into #subtitle-overlay at the bottom.
+     *
+     * @param {Object} data - Cue payload from SubtitleManager
+     * @param {boolean} isHdr - HDR status
+     * @private
+     */
+    _renderPrimarySubtitles(data, isHdr) {
+        const bottomOverlay = document.getElementById('subtitle-overlay');
+        const topOverlay = document.getElementById('subtitle-top-overlay');
+        if (!bottomOverlay && !topOverlay) return;
+
+        let cues = [];
+        if (data) {
+            if (Array.isArray(data.cues) && data.cues.length > 0) {
+                cues = data.cues;
+            } else if (data.text && data.text.trim().length > 0) {
+                cues = [
+                    {
+                        text: data.text,
+                        position: data.position || 'bottom',
+                        duration: data.duration,
+                        endTicks: data.endTicks
+                    }
+                ];
+            }
+        }
+
+        if (cues.length === 0) {
+            if (bottomOverlay) {
+                bottomOverlay.innerHTML = '';
+                bottomOverlay.classList.add('hidden');
+            }
+            if (topOverlay) {
+                topOverlay.innerHTML = '';
+                topOverlay.classList.add('hidden');
+            }
+            return;
+        }
+
+        // Check user setting for overlapping cues and top signs
+        const allowOverlapping = PlayerSettings.get('subtitleOverlappingCues') !== false;
+        const isPrimBottom = SubtitleStyles.isPrimarySubtitleInBottomHalf();
+        const topCues = [];
+        const bottomCues = [];
+
+        // Partition cues into screen hemispheres
+        for (const cue of cues) {
+            // When overlapping cues are disabled, suppress top positioning routing
+            if (allowOverlapping && cue.position === 'top') {
+                topCues.push(cue);
+            } else {
+                bottomCues.push(cue);
+            }
+        }
+
+        if (isPrimBottom) {
+            this._renderCuesIntoOverlay(bottomOverlay, bottomCues, isHdr, false);
+            this._renderCuesIntoOverlay(topOverlay, topCues, isHdr, false);
+        } else {
+            // User explicitly configured primary subtitles in the top hemisphere
+            this._renderCuesIntoOverlay(bottomOverlay, cues, isHdr, false);
+            if (topOverlay) {
+                topOverlay.innerHTML = '';
+                topOverlay.classList.add('hidden');
+            }
+        }
+    }
+
+    /**
+     * Renders active secondary subtitle cues into the secondary subtitle overlay.
+     * Inherits visual styles from the primary subtitle with secondary size overrides
+     * and stacks concurrent cues if multiple lines are active.
+     *
+     * @param {Object} data - Cue payload from SubtitleManager
+     * @param {boolean} isHdr - Media HDR status for opacity selection
+     * @private
+     */
+    _renderSecondarySubtitles(data, isHdr) {
+        // Resolve target secondary overlay element
+        const overlay = document.getElementById('secondary-subtitle-overlay');
+        if (!overlay) return;
+
+        // Extract cue array or construct single cue item
+        let cues = [];
+        if (data) {
+            if (Array.isArray(data.cues) && data.cues.length > 0) {
+                // Multi-cue array from tick interval collector
+                cues = data.cues;
+            } else if (data.text && typeof data.text === 'string' && data.text.trim().length > 0) {
+                // Fallback for direct text payload or legacy cue event
+                cues = [
+                    {
+                        text: data.text,
+                        position: data.position || 'top',
+                        duration: data.duration,
+                        endTicks: data.endTicks
+                    }
+                ];
+            }
+        }
+
+        // Delegate to shared overlay cue rendering with isSecondary enabled
+        this._renderCuesIntoOverlay(overlay, cues, isHdr, true);
+    }
+
+    _onSubtitleChange(data) {
+        const bottomOverlay = document.getElementById('subtitle-overlay');
+        const topOverlay = document.getElementById('subtitle-top-overlay');
+        if (!bottomOverlay && !topOverlay) return;
 
         // timeout logic replaced by _onTimeUpdate check
 
-        if (data && data.text && data.text.trim().length > 0) {
+        const hasText = data && typeof data.text === 'string' && data.text.trim().length > 0;
+        const hasCues = data && Array.isArray(data.cues) && data.cues.length > 0;
+
+        if (data && (hasText || hasCues)) {
             /* -------------------------------------------------------------
                Retain a reference to the active primary cue data payload so that
                real-time appearance adjustments (e.g. toggling subtitle color
@@ -3778,42 +4008,14 @@ class PlayerPage extends Page {
                ------------------------------------------------------------- */
             this._currentSubtitleData = data;
 
-            // Render subtitle
-            // Cue text is external content (SRT/VTT/ASS from the server or a
-            // sidecar file); SubtitleParser only strips ASS {...} tags, so it
-            // must be sanitized before innerHTML. sanitizeSubtitleText escapes
-            // everything and re-allows only bare <i>/<b>/<u>/<em>/<strong>,
-            // preserving legitimate cue styling without an injection surface.
-            overlay.innerHTML = `<span class="subtitle-line">${sanitizeSubtitleText(data.text)}</span>`;
-            overlay.classList.remove('hidden');
-
-            /* -------------------------------------------------------------
-               Determine if active media source represents HDR content.
-               Pass HDR context to get independent opacity styles.
-               ------------------------------------------------------------- */
             const isHdr = this._player?.isCurrentMediaHDR?.() || false;
-            const styles = SubtitleStyles.getTextStyles(isHdr);
-
-            // Apply to the span
-            const span = overlay.querySelector('.subtitle-line');
-            if (span) {
-                SubtitleStyles.applyStyles(span, styles);
-
-                // Ensure the selected font is loaded if not already ready/failed, then re-apply if needed
-                const fontId = SubtitleStyles.getCurrentFontId();
-                if (fontId && !FontLoader.isFontLoaded(fontId) && !FontLoader.hasFontFailed(fontId)) {
-                    FontLoader.loadFont(fontId).then((loaded) => {
-                        // Re-apply styles after font is loaded to trigger repaint
-                        if (loaded) {
-                            SubtitleStyles.applyStyles(span, styles);
-                        }
-                    });
-                }
-            }
+            this._renderPrimarySubtitles(data, isHdr);
 
             // Apply container styles (position)
-            const windowStyles = SubtitleStyles.getWindowStyles();
-            SubtitleStyles.applyStyles(overlay, windowStyles);
+            if (bottomOverlay) {
+                const windowStyles = SubtitleStyles.getWindowStyles();
+                SubtitleStyles.applyStyles(bottomOverlay, windowStyles);
+            }
 
             // =====================================================================
             // Set end time for sync clearing (used by _onTimeUpdate to auto-clear
@@ -3856,6 +4058,11 @@ class PlayerPage extends Page {
             overlay.innerHTML = '';
             overlay.classList.add('hidden');
         }
+        const topOverlay = document.getElementById('subtitle-top-overlay');
+        if (topOverlay) {
+            topOverlay.innerHTML = '';
+            topOverlay.classList.add('hidden');
+        }
         this._subtitleEndTime = null;
 
         // Synchronize SubtitleManager's active cue state so that if playback re-enters
@@ -3876,49 +4083,27 @@ class PlayerPage extends Page {
      * font, weight, opacity, background) but use independent size + position settings.
      * They render into #secondary-subtitle-overlay which is positioned at the top.
      *
-     * @param {Object} data - Cue data: { text, duration, endTicks }
+     * @param {Object} data - Cue data: { text, duration, endTicks, cues }
      */
     _onSecondarySubtitleChange(data) {
         const overlay = document.getElementById('secondary-subtitle-overlay');
         if (!overlay) return;
 
-        if (data && data.text && data.text.trim().length > 0) {
+        const hasText = data && typeof data.text === 'string' && data.text.trim().length > 0;
+        const hasCues = data && Array.isArray(data.cues) && data.cues.length > 0;
+
+        if (data && (hasText || hasCues)) {
             /* -------------------------------------------------------------
                Retain secondary cue data for immediate real-time styling updates.
                ------------------------------------------------------------- */
             this._currentSecondarySubtitleData = data;
 
-            // Render the secondary subtitle text (sanitized: escapes all HTML,
-            // re-allows only bare i/b/u/em/strong styling tags)
-            overlay.innerHTML = `<span class="subtitle-line">${sanitizeSubtitleText(data.text)}</span>`;
-            overlay.classList.remove('hidden');
-
-            /* -------------------------------------------------------------
-               Retrieve player HDR state to fetch appropriate opacity values.
-               Secondary subtitles inherit opacity and styling from primary settings.
-               ------------------------------------------------------------- */
             const isHdr = this._player?.isCurrentMediaHDR?.() || false;
-            const styles = SubtitleStyles.getSecondaryTextStyles(isHdr);
-
-            const span = overlay.querySelector('.subtitle-line');
-            if (span) {
-                SubtitleStyles.applyStyles(span, styles);
-
-                // Ensure font is loaded if not already ready/failed (same font as primary — likely already cached)
-                const fontId = SubtitleStyles.getCurrentFontId();
-                if (fontId && !FontLoader.isFontLoaded(fontId) && !FontLoader.hasFontFailed(fontId)) {
-                    FontLoader.loadFont(fontId).then((loaded) => {
-                        // Re-apply after font loads to trigger repaint
-                        if (loaded) {
-                            SubtitleStyles.applyStyles(span, styles);
-                        }
-                    });
-                }
-            }
+            this._renderSecondarySubtitles(data, isHdr);
 
             // Apply secondary window/position styles (independent from primary position)
-            const windowStyles = SubtitleStyles.getSecondaryWindowStyles();
-            SubtitleStyles.applyStyles(overlay, windowStyles);
+            const secondaryWindowStyles = SubtitleStyles.getSecondaryWindowStyles();
+            SubtitleStyles.applyStyles(overlay, secondaryWindowStyles);
 
             // =====================================================================
             // Track when this cue ends so _onTimeUpdate can clear it.
@@ -4002,6 +4187,14 @@ class PlayerPage extends Page {
             !primaryOverlay.classList.contains('hidden') &&
             primaryOverlay.innerHTML.trim().length > 0
         );
+        const topPrimaryOverlay = document.getElementById('subtitle-top-overlay');
+        const hasTopPrimary = !!(
+            topPrimaryOverlay &&
+            !topPrimaryOverlay.classList.contains('hidden') &&
+            topPrimaryOverlay.innerHTML.trim().length > 0
+        );
+        const hasAnyPrimary = hasPrimaryOverlay || hasTopPrimary;
+
         const hasSecondaryOverlay = !!(
             secondaryOverlay &&
             !secondaryOverlay.classList.contains('hidden') &&
@@ -4009,7 +4202,7 @@ class PlayerPage extends Page {
         );
 
         const isDual =
-            (hasSecondaryTrack && (hasPrimaryTrack || hasPrimaryOverlay)) || (hasPrimaryOverlay && hasSecondaryOverlay);
+            (hasSecondaryTrack && (hasPrimaryTrack || hasAnyPrimary)) || (hasAnyPrimary && hasSecondaryOverlay);
         if (pageEl) pageEl.classList.toggle('has-dual-subtitles', isDual);
         if (playerContainer) playerContainer.classList.toggle('has-dual-subtitles', isDual);
 
@@ -4032,6 +4225,11 @@ class PlayerPage extends Page {
         if (primaryOverlay) {
             primaryOverlay.classList.toggle('pos-bottom', isPrimBottom);
             primaryOverlay.classList.toggle('pos-top', !isPrimBottom);
+        }
+
+        if (topPrimaryOverlay) {
+            topPrimaryOverlay.classList.add('pos-top');
+            topPrimaryOverlay.classList.remove('pos-bottom');
         }
 
         const isSecBottom = SubtitleStyles.isSecondarySubtitleInBottomHalf();
@@ -4129,6 +4327,7 @@ class PlayerPage extends Page {
 
         // Refresh primary overlay
         const overlay = document.getElementById('subtitle-overlay');
+        const topOverlay = document.getElementById('subtitle-top-overlay');
         if (overlay) {
             const isPrimBottom = SubtitleStyles.isPrimarySubtitleInBottomHalf();
             overlay.classList.toggle('pos-bottom', isPrimBottom);
@@ -4137,36 +4336,16 @@ class PlayerPage extends Page {
             // Re-apply container styles (position/window) unconditionally
             const windowStyles = SubtitleStyles.getWindowStyles();
             SubtitleStyles.applyStyles(overlay, windowStyles);
+        }
 
-            if (!overlay.classList.contains('hidden')) {
-                /* -------------------------------------------------------------
-                   Re-render the active primary cue through sanitizeSubtitleText
-                   so that dynamic tag formatting adjustments (such as toggling
-                   subtitleOverrideColors in the OSD) take effect immediately.
-                   ------------------------------------------------------------- */
-                if (this._currentSubtitleData && this._currentSubtitleData.text) {
-                    overlay.innerHTML = `<span class="subtitle-line">${sanitizeSubtitleText(this._currentSubtitleData.text)}</span>`;
-                }
-
-                const span = overlay.querySelector('.subtitle-line');
-                if (span) {
-                    log.debug('Refreshing primary subtitle styles');
-
-                    // Re-apply text styles with current HDR status
-                    const styles = SubtitleStyles.getTextStyles(isHdr);
-                    SubtitleStyles.applyStyles(span, styles);
-
-                    // Handle font loading if changed by user settings
-                    const fontId = SubtitleStyles.getCurrentFontId();
-                    if (fontId) {
-                        FontLoader.loadFont(fontId, true).then((loaded) => {
-                            if (loaded) {
-                                SubtitleStyles.applyStyles(span, styles);
-                            }
-                        });
-                    }
-                }
-            }
+        if (this._currentSubtitleData) {
+            /* -------------------------------------------------------------
+               Re-render the active primary cues through sanitizeSubtitleText
+               so that dynamic tag formatting adjustments (such as toggling
+               subtitleOverrideColors in the OSD) take effect immediately across
+               both bottom and top screen hemisphere overlays.
+               ------------------------------------------------------------- */
+            this._renderPrimarySubtitles(this._currentSubtitleData, isHdr);
         }
 
         // Refresh secondary overlay (inherits primary appearance — always re-apply on any change)
@@ -4180,31 +4359,11 @@ class PlayerPage extends Page {
             const secondaryWindowStyles = SubtitleStyles.getSecondaryWindowStyles();
             SubtitleStyles.applyStyles(secondaryOverlay, secondaryWindowStyles);
 
-            if (!secondaryOverlay.classList.contains('hidden')) {
+            if (this._currentSecondarySubtitleData) {
                 /* -------------------------------------------------------------
                    Re-render active secondary cue text through sanitizeSubtitleText.
                    ------------------------------------------------------------- */
-                if (this._currentSecondarySubtitleData && this._currentSecondarySubtitleData.text) {
-                    secondaryOverlay.innerHTML = `<span class="subtitle-line">${sanitizeSubtitleText(this._currentSecondarySubtitleData.text)}</span>`;
-                }
-
-                const span = secondaryOverlay.querySelector('.subtitle-line');
-                if (span) {
-                    log.debug('Refreshing secondary subtitle styles');
-
-                    // Secondary uses inherited styles with its own size override and respects HDR opacity settings
-                    const styles = SubtitleStyles.getSecondaryTextStyles(isHdr);
-                    SubtitleStyles.applyStyles(span, styles);
-
-                    const fontId = SubtitleStyles.getCurrentFontId();
-                    if (fontId) {
-                        FontLoader.loadFont(fontId, true).then((loaded) => {
-                            if (loaded) {
-                                SubtitleStyles.applyStyles(span, styles);
-                            }
-                        });
-                    }
-                }
+                this._renderSecondarySubtitles(this._currentSecondarySubtitleData, isHdr);
             }
         }
 
@@ -4263,7 +4422,7 @@ class PlayerPage extends Page {
         try {
             const mediaSource = this._player.getCurrentMediaSource();
             const playerState = this._getPlayerState(manualPositionTicks);
-            const isPaused = eventName === 'pause';
+            const isPaused = this._isPaused;
 
             const playSessionId = mediaSource?.PlaySessionId || mediaSource?.LiveStreamId;
 
@@ -4277,17 +4436,18 @@ class PlayerPage extends Page {
                     playQueue.stampPlaylistItemId(this._item),
                 ...playerState,
                 IsPaused: isPaused,
-                EventName: eventName
+                EventName: eventName === 'pause_heartbeat' ? 'timeupdate' : eventName
             };
 
             // ================================================================
             // OPTIMIZED PROGRESS PAYLOAD:
             // Only attach NowPlayingQueue on explicit state transitions (e.g. pause,
-            // unpause, track change), NOT on every routine 10-second timeupdate.
-            // This cuts megabytes of unnecessary JSON payload serialization and
-            // prevents bandwidth / connection congestion during active video playback.
+            // unpause, track change), NOT on routine 10-second timeupdate or
+            // pause heartbeat intervals. This cuts megabytes of unnecessary JSON
+            // payload serialization and prevents connection congestion during
+            // playback and extended pauses.
             // ================================================================
-            if (eventName !== 'timeupdate') {
+            if (eventName !== 'timeupdate' && eventName !== 'pause_heartbeat') {
                 info.NowPlayingQueue = this._buildNowPlayingQueue();
                 log.info(`Reporting ${eventName}, IsPaused:`, isPaused);
             }
@@ -4479,7 +4639,11 @@ class PlayerPage extends Page {
             log.warn('Backdrop image failed to load, maintaining solid black loading background');
 
             // Fallback: If native interception failed, attempt JS fetch & Blob URL conversion
-            if (typeof customHeaders !== 'undefined' && customHeaders?.hasCustomHeaders?.() && (img.src === backdropUrl || !img.src.startsWith('blob:'))) {
+            if (
+                typeof customHeaders !== 'undefined' &&
+                customHeaders?.hasCustomHeaders?.() &&
+                (img.src === backdropUrl || !img.src.startsWith('blob:'))
+            ) {
                 customHeaders
                     .resolveImageUrl(backdropUrl, null, { bypassNative: true })
                     .then((blobUrl) => {
@@ -5621,75 +5785,105 @@ class PlayerPage extends Page {
         // Invalidate stale caches so pages reload fresh data after playback
         if (this._item) {
             try {
-                // Resolve user-configured watched threshold percentage fraction
-                const thresholdFraction = this._getWatchedThresholdFraction();
-
-                // Live television streams have rolling buffer durations and must not trigger completion
-                const isLive =
-                    this._item?.Type === 'TvChannel' ||
-                    Boolean(mediaSource?.LiveStreamId || mediaSource?.IsInfiniteStream);
-
-                // Determine whether playback completed naturally or crossed the user threshold
-                const isNearComplete =
-                    !isLive &&
-                    durationTicks > 0 &&
-                    (this._isPlaybackEnded || positionTicks >= durationTicks * thresholdFraction);
-
                 const itemId = this._item.Id;
 
-                // Persist authoritative client playback stop snapshot to in-memory state.
-                // This acts as a reliable source of truth during immediate page navigation
-                // in case the server database transaction is still committing.
-                const stopSnapshot = {
-                    itemId,
-                    seriesId: this._item.SeriesId || null,
-                    seasonId: this._item.SeasonId || null,
-                    positionTicks: isNearComplete ? 0 : positionTicks,
-                    durationTicks,
-                    isNearComplete,
-                    timestamp: Date.now()
-                };
+                /*
+                 * -------------------------------------------------------------
+                 * GHOST MODE PLAYBACK STOP GUARD
+                 * -------------------------------------------------------------
+                 * In Ghost Mode (incognito/private playback), media is played
+                 * strictly without server reporting. To prevent leaking progress
+                 * back into the client interface, we must NEVER generate
+                 * authoritative stop snapshots or patch in-memory library/episode
+                 * caches when stopping a Ghost Mode session.
+                 *
+                 * If running in standard playback mode, we persist the stop
+                 * snapshot to bridge any delay while the server SQLite transaction
+                 * commits to disk.
+                 * -------------------------------------------------------------
+                 */
+                if (!this._isGhostMode) {
+                    // Resolve user-configured watched threshold percentage fraction
+                    const thresholdFraction = this._getWatchedThresholdFraction();
 
-                // Store singular reference for backwards compatibility
-                state.set('playback:lastStopped', stopSnapshot);
+                    // Live television streams have rolling buffer durations and must not trigger completion
+                    const isLive =
+                        this._item?.Type === 'TvChannel' ||
+                        Boolean(mediaSource?.LiveStreamId || mediaSource?.IsInfiniteStream);
 
-                // Store item-keyed reference so playing subsequent media does not erase this item's snapshot
-                state.set(`playback:lastStopped:${itemId}`, stopSnapshot);
+                    // Determine whether playback completed naturally or crossed the user threshold
+                    const isNearComplete =
+                        !isLive &&
+                        durationTicks > 0 &&
+                        (this._isPlaybackEnded || positionTicks >= durationTicks * thresholdFraction);
 
-                // Maintain bounded map of recent stop snapshots
-                const stoppedMap = state.get('playback:lastStoppedMap') || {};
-                stoppedMap[itemId] = stopSnapshot;
-                state.set('playback:lastStoppedMap', stoppedMap);
+                    // Persist authoritative client playback stop snapshot to in-memory state.
+                    // This acts as a reliable source of truth during immediate page navigation
+                    // in case the server database transaction is still committing.
+                    const stopSnapshot = {
+                        itemId,
+                        seriesId: this._item.SeriesId || null,
+                        seasonId: this._item.SeasonId || null,
+                        positionTicks: isNearComplete ? 0 : positionTicks,
+                        durationTicks,
+                        isNearComplete,
+                        timestamp: Date.now()
+                    };
 
-                // Update cached played and progress state across all library state caches
-                const allState = state.getAll();
-                for (const [key, val] of Object.entries(allState)) {
-                    if (key.startsWith('library:state:') && val?.stateData?.items) {
-                        const match = val.stateData.items.find(({ Id }) => Id === itemId);
-                        if (match) {
-                            match.UserData = match.UserData || {};
-                            if (isNearComplete) {
-                                match.UserData.Played = true;
-                                match.UserData.PlaybackPositionTicks = 0;
-                                match.UserData.UnplayedItemCount = 0;
-                            } else if (positionTicks > 0) {
-                                match.UserData.PlaybackPositionTicks = positionTicks;
+                    // Store singular reference for backwards compatibility
+                    state.set('playback:lastStopped', stopSnapshot);
+
+                    // Store item-keyed reference so playing subsequent media does not erase this item's snapshot
+                    state.set(`playback:lastStopped:${itemId}`, stopSnapshot);
+
+                    // Maintain bounded map of recent stop snapshots
+                    const stoppedMap = state.get('playback:lastStoppedMap') || {};
+                    stoppedMap[itemId] = stopSnapshot;
+                    state.set('playback:lastStoppedMap', stoppedMap);
+
+                    // Update cached played and progress state across all library state caches
+                    const allState = state.getAll();
+                    for (const [key, val] of Object.entries(allState)) {
+                        if (key.startsWith('library:state:') && val?.stateData?.items) {
+                            const match = val.stateData.items.find(({ Id }) => Id === itemId);
+                            if (match) {
+                                match.UserData = match.UserData || {};
+                                if (isNearComplete) {
+                                    match.UserData.Played = true;
+                                    match.UserData.PlaybackPositionTicks = 0;
+                                    match.UserData.UnplayedItemCount = 0;
+                                } else if (positionTicks > 0) {
+                                    match.UserData.PlaybackPositionTicks = positionTicks;
+                                }
+                            }
+                        }
+
+                        // Also patch any in-memory episode caches so season listings reflect new progress
+                        if (key.startsWith('details:episodes:') && Array.isArray(val)) {
+                            const match = val.find((ep) => ep?.Id === itemId);
+                            if (match) {
+                                match.UserData = match.UserData || {};
+                                if (isNearComplete) {
+                                    match.UserData.Played = true;
+                                    match.UserData.PlaybackPositionTicks = 0;
+                                } else if (positionTicks > 0) {
+                                    match.UserData.PlaybackPositionTicks = positionTicks;
+                                }
                             }
                         }
                     }
-
-                    // Also patch any in-memory episode caches so season listings reflect new progress
-                    if (key.startsWith('details:episodes:') && Array.isArray(val)) {
-                        const match = val.find((ep) => ep?.Id === itemId);
-                        if (match) {
-                            match.UserData = match.UserData || {};
-                            if (isNearComplete) {
-                                match.UserData.Played = true;
-                                match.UserData.PlaybackPositionTicks = 0;
-                            } else if (positionTicks > 0) {
-                                match.UserData.PlaybackPositionTicks = positionTicks;
-                            }
-                        }
+                } else {
+                    // Under Ghost Mode: Purge any lingering stop snapshot for this specific item
+                    // to ensure destination views (DetailsPage, HomePage) never reconcile ghost playback
+                    log.info('Ghost Mode is active: skipping playback stop snapshot and client cache mutation');
+                    if (state.get('playback:lastStopped')?.itemId === itemId) {
+                        state.delete('playback:lastStopped');
+                    }
+                    state.delete(`playback:lastStopped:${itemId}`);
+                    const stoppedMap = state.get('playback:lastStoppedMap');
+                    if (stoppedMap && stoppedMap[itemId]) {
+                        delete stoppedMap[itemId];
+                        state.set('playback:lastStoppedMap', stoppedMap);
                     }
                 }
             } catch (cacheErr) {
@@ -5700,8 +5894,14 @@ class PlayerPage extends Page {
             api.clearEtagCache();
             api.clearEtagCacheForItem?.(this._item.Id);
 
-            // Clear prewarm cache so stale playback info and pre-stop metadata are discarded
-            prewarmManager.clear();
+            // =================================================================
+            // Prewarm Cache Invalidation
+            // =================================================================
+            // Clear prewarm cache so stale playback info and pre-stop metadata
+            // are discarded when leaving playback or switching media items.
+            if (typeof prewarmManager !== 'undefined' && typeof prewarmManager.clear === 'function') {
+                prewarmManager.clear();
+            }
 
             // Invalidate home page's rendered row cache so returning to Home loads fresh rows
             state.delete('home:pageCache');
@@ -6017,8 +6217,13 @@ class PlayerPage extends Page {
             eventBus.emit('player:stopped', { itemId: this._item?.Id, reason: 'destroy' });
         }
 
+        // =====================================================================
+        // Session Teardown Cache Purge
+        // =====================================================================
         // Clear prewarm manager to ensure stale item state does not linger across sessions
-        prewarmManager.clear();
+        if (typeof prewarmManager !== 'undefined' && typeof prewarmManager.clear === 'function') {
+            prewarmManager.clear();
+        }
 
         // Cancel any pending auto-recovery timers
         this._cancelAutoRecovery();
@@ -6111,6 +6316,21 @@ class PlayerPage extends Page {
         // Disable Tizen AVPlayer transparency mode and clear state classes
         document.body.classList.remove('player-active', 'lyrics-active');
         document.documentElement.classList.remove('player-active');
+
+        // ---------------------------------------------------------------------
+        // Kick WAM compositor layer on Tizen to exit video overlay punch-through
+        // ---------------------------------------------------------------------
+        // Dropping .player-active removes CSS transparency, but older Samsung
+        // Web Application Manager (WAM) compositors can remain locked in video
+        // overlay plane mode unless forced to re-evaluate the layer stack.
+        // ---------------------------------------------------------------------
+        try {
+            if (tizenAdapter && typeof tizenAdapter.resetCompositorLayer === 'function') {
+                tizenAdapter.resetCompositorLayer();
+            }
+        } catch (_) {
+            // Non-fatal if platform lacks Tizen compositor hooks
+        }
 
         // ---------------------------------------------------------------------
         // Restore Android Window & Fullscreen Configuration

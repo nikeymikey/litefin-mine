@@ -7,6 +7,7 @@
  */
 
 import { logger } from '../../utils/Logger.js';
+import { platformInfo } from '../../utils/PlatformInfo.js';
 import { PlayerSettings } from '../../utils/PlayerSettings.js';
 import { BaseProfile } from './BaseProfile.js';
 import { webosAdapter } from '../../webos/WebOSAdapter.js';
@@ -135,37 +136,15 @@ function probeDts(video) {
     return confirmed ? true : null;
 }
 
-function getWebOSVersion() {
-    const userAgent = navigator.userAgent.toLowerCase();
-    const match = /(?:chrome|crios|crmo)\/([0-9.]+)/.exec(userAgent);
-    if (!match) {
-        // Ancient WebOS 1.x/2.x platforms use pure WebKit without Chrome in UserAgent.
-        // Fall back to parsing the AppleWebKit version number:
-        //   AppleWebKit/538.2 -> WebOS 2.x
-        //   AppleWebKit/537.41 -> WebOS 1.x
-        const webkitMatch = /applewebkit\/([0-9.]+)/.exec(userAgent);
-        if (webkitMatch) {
-            const webkitVersion = parseFloat(webkitMatch[1]);
-            if (webkitVersion >= 538) return 2;
-            if (webkitVersion >= 537) return 1;
-        }
-        return 1; // Minimum safe fallback instead of 0
-    }
-
-    const versionMajor = parseInt(match[1].split('.')[0], 10);
-
-    if (versionMajor >= 120) return 25; // Estimate for WebOS 25
-    if (versionMajor >= 108) return 24;
-    if (versionMajor >= 94) return 23;
-    if (versionMajor >= 87) return 22;
-    if (versionMajor >= 79) return 6;
-    if (versionMajor >= 68) return 5;
-    if (versionMajor >= 53) return 4;
-    if (versionMajor >= 38) return 3;
-    if (versionMajor >= 34) return 2;
-    if (versionMajor >= 26) return 1;
-
-    return 1; // Fallback for very old versions
+/**
+ * Resolves the LG webOS major release version.
+ * Delegates to the centralized platformInfo single source of truth.
+ *
+ * @returns {number} webOS major version float (defaulting to 1 if unknown)
+ */
+export function getWebOSVersion() {
+    // Leverage unified platformInfo webOS version detection
+    return platformInfo.webosVersion || 1;
 }
 
 // Max audio channels — default to 6 for surround support on TV hardware
@@ -292,23 +271,27 @@ export function getDeviceCapabilities() {
     const dts =
         dtsSetting === 'enable' ? true : dtsSetting === 'disable' ? false : codecs.dts === true || webosVersion < 5;
 
-    const manualRes = PlayerSettings.get('maxResolution');
-    if (manualRes && manualRes !== 'auto') {
-        switch (manualRes) {
-            case '720p':
-            case '1080p':
-                uhd = false;
-                uhd8K = false;
-                break;
-            case '2160p':
-                uhd = true;
-                uhd8K = false;
-                break;
-            case '4320p':
-                uhd = true;
-                uhd8K = true;
-                break;
-        }
+    const manualRes = BaseProfile.getMaxResolution();
+    if (manualRes) {
+        uhd = manualRes.width >= 3840;
+        uhd8K = manualRes.width >= 7680;
+    }
+
+    // ------------------------------------------------------------------------
+    // Largest video the server may send (see the size limit in buildJellyfinProfile)
+    // ------------------------------------------------------------------------
+    // A manual Max resolution always applies. In auto mode the limit comes from
+    // the panel's uhd / uhd8K flags, and only once webOS has reported them:
+    // before that a 4K panel looks like 1080p, and a limit would block 4K.
+    // screenWidth / screenHeight are not used: on many TVs they report the
+    // 1080p UI size rather than the panel.
+    let maxVideoSize = manualRes;
+    if (!maxVideoSize && info && info.uhd !== undefined) {
+        maxVideoSize = uhd8K
+            ? { width: 7680, height: 4320 }
+            : uhd
+              ? { width: 3840, height: 2160 }
+              : { width: 1920, height: 1080 };
     }
 
     const caps = {
@@ -319,6 +302,8 @@ export function getDeviceCapabilities() {
         screenHeight: screenHeightHw || (uhd8K ? 4320 : uhd ? 2160 : 1080),
         uhd,
         uhd8K,
+        maxVideoWidth: maxVideoSize ? maxVideoSize.width : null,
+        maxVideoHeight: maxVideoSize ? maxVideoSize.height : null,
         hdr10,
         hdr10Plus: false,
         hlg: hdr10,
@@ -377,10 +362,47 @@ function _buildMinimalProfile(caps) {
                 Protocol: 'http'
             }
         ],
-        CodecProfiles: [],
+        // The size limit still applies: Force Transcode is what users pick when a
+        // 4K transcode fails on a 1080p panel
+        CodecProfiles: _buildVideoSizeLimitProfiles(caps),
         SubtitleProfiles: BaseProfile.getSubtitleProfiles(),
         ResponseProfiles: []
     };
+}
+
+/**
+ * Codec profile that limits the video size to caps.maxVideoWidth x caps.maxVideoHeight.
+ *
+ * The server only scales a transcode down when it has to cut the bitrate. A 4K
+ * file whose bitrate is already under MaxStreamingBitrate is otherwise
+ * transcoded at full size, which a 1080p panel can't decode (playback error).
+ * A Video codec profile with no Codec applies to every codec: the server uses
+ * Width / Height as MaxWidth / MaxHeight for transcodes, and transcodes larger
+ * sources instead of direct-playing them.
+ * @param {Object} caps - Result of getDeviceCapabilities()
+ * @returns {Array} One codec profile, or none when there is no known limit
+ */
+function _buildVideoSizeLimitProfiles(caps) {
+    if (!caps.maxVideoWidth || !caps.maxVideoHeight) return [];
+    return [
+        {
+            Type: 'Video',
+            Conditions: [
+                {
+                    Condition: 'LessThanEqual',
+                    Property: 'Width',
+                    Value: String(caps.maxVideoWidth),
+                    IsRequired: false
+                },
+                {
+                    Condition: 'LessThanEqual',
+                    Property: 'Height',
+                    Value: String(caps.maxVideoHeight),
+                    IsRequired: false
+                }
+            ]
+        }
+    ];
 }
 
 export function buildJellyfinProfile(options = {}) {
@@ -433,10 +455,12 @@ export function buildJellyfinProfile(options = {}) {
     // Dolby TrueHD: WebOS web applications and MediaPipeline lack native decode
     // or bitstream passthrough for TrueHD from HTTP progressive media streams.
     // TrueHD bitstream is only supported on LG TVs via external HDMI inputs.
-    // We must ensure TrueHD is never advertised in DirectPlayProfiles or
-    // DirectStreamProfiles, so Jellyfin copies video and transcodes TrueHD to E-AC-3/AC-3.
+    // TrueHD is advertised only when forced on in settings. On Auto it is not advertised in
+    // DirectPlayProfiles or DirectStreamProfiles, so Jellyfin copies video and transcodes
+    // TrueHD to E-AC-3/AC-3. Forced on, Jellyfin is told the TV can take it.
     // -------------------------------------------------------------------------
-    const enableTrueHd = false;
+    const trueHdSetting = PlayerSettings.get('enableTrueHd');
+    const enableTrueHd = trueHdSetting === 'enable';
 
     log.info('Evaluation flags:', {
         isHtml5,
@@ -463,8 +487,10 @@ export function buildJellyfinProfile(options = {}) {
         maxBitrate = 40000000;
     }
 
-    // Resolve user's maximum audio channels setting (-1 = all/auto hardware capability)
+    // Native webOS can decode E-AC-3 7.1 independently of its speaker layout.
+    // In Auto, keep the fallback channel cap for the other codecs.
     const userMaxChannels = PlayerSettings.get('allowedAudioChannels');
+    const useNativeEac3Channels = !isHtml5 && !(userMaxChannels > 0);
     // When DTS or TrueHD passthrough is enabled, TV/eARC soundbar systems support full 7.1 (8-channel)
     // audio bitstreams. Defaulting to 6 channels causes Jellyfin server's CodecProfiles condition
     // (AudioChannels <= 6) to reject DirectPlay for 7.1 tracks with AudioChannelsNotSupported,
@@ -624,6 +650,22 @@ export function buildJellyfinProfile(options = {}) {
                 AudioCodec: 'vorbis,opus'
             });
         }
+
+        // =====================================================================
+        // HLS Container DirectPlay Profile
+        // =====================================================================
+        // WebOS plays HLS streams client-side via either the native hardware
+        // media pipeline or the hls.js fallback. Declaring Container: 'hls'
+        // lets pre-packaged HLS sources (e.g. addon VOD streams) direct-play
+        // or direct-stream instead of failing with NoCompatibleStream when the
+        // server cannot or does not transcode them.
+        // =====================================================================
+        directPlayProfiles.push({
+            Container: 'hls',
+            Type: 'Video',
+            VideoCodec: generalVideoCodecs.join(','),
+            AudioCodec: audioCodecString
+        });
 
         /*
          * Native WebOS DirectPlay for TS and M2TS containers:
@@ -811,34 +853,49 @@ export function buildJellyfinProfile(options = {}) {
     if (enableTrueHd) directAudioCodecsArr.push('truehd');
     const directAudioCodecs = directAudioCodecsArr.join(',');
 
-    let transVideoCodecs = hevcInHls ? 'h264,hevc' : 'h264';
+    /*
+     * =========================================================================
+     * HLS Transcoding / Remux Video Codec Selection by Container
+     * =========================================================================
+     * MPEG-TS ('ts') only supports H.264 and HEVC on WebOS. Advertising AV1,
+     * VP9, or legacy codecs inside a 'ts' TranscodingProfile causes Jellyfin
+     * to stream-copy AV1 into MPEG-TS segments during remux/DirectStream.
+     * WebOS's native TS demuxer cannot decode AV1 PIDs in MPEG-TS, resulting
+     * in audio-only playback with a black screen (videoWidth/videoHeight = 0).
+     *
+     * fMP4 ('mp4') HLS natively supports AV1 alongside H.264 and HEVC, so AV1
+     * remuxing is scoped strictly to fMP4 profiles.
+     * =========================================================================
+     */
+    let tsVideoCodecs = hevcInHls ? 'h264,hevc' : 'h264';
+    let fmp4VideoCodecs = ['h264', ...(hevcInHls ? ['hevc'] : []), ...(enableAV1 ? ['av1'] : [])].join(',');
 
-    if (playbackMode === 'remux') {
+    if (playbackMode === 'remux' || playbackMode === 'transcodeAudio') {
         // -----------------------------------------------------------------------
-        // Change Container / Remux:
-        //   Video → copy verbatim ('copy' tells Jellyfin to stream video as-is)
-        //   Audio → transcoded to preferred codec via transAudioCodecsArr above
+        // Change Container / Remux & Transcode Audio Only:
+        //   Video -> copy verbatim into container-compatible codecs
+        //   Audio -> transcoded to preferred codec via transAudioCodecsArr above
         // -----------------------------------------------------------------------
-        transVideoCodecs = 'copy';
-    } else if (playbackMode === 'transcodeAudio') {
-        // -----------------------------------------------------------------------
-        // Transcode Audio Only:
-        //   Video → copy verbatim (same as remux — 'copy' passes video through)
-        //   Audio → always re-encoded to the preferred transcode target codec
-        // -----------------------------------------------------------------------
-        transVideoCodecs = 'copy';
+        tsVideoCodecs = enableHEVC ? 'h264,hevc' : 'h264';
+        fmp4VideoCodecs = [
+            'h264',
+            ...(enableHEVC ? ['hevc'] : []),
+            ...(enableAV1 ? ['av1'] : []),
+            ...(enableVP9 ? ['vp9'] : [])
+        ].join(',');
     } else if (playbackMode === 'transcodeVideo') {
         // -----------------------------------------------------------------------
         // Transcode Video Only:
-        //   Video → always re-encoded to H264 (clear VideoCodec to force encode)
-        //   Audio → copy verbatim (all audio codecs declared in AudioCodec so
+        //   Video -> always re-encoded to H264 (clear VideoCodec to force encode)
+        //   Audio -> copy verbatim (all audio codecs declared in AudioCodec so
         //           the server selects whichever the source has and copies it)
         // -----------------------------------------------------------------------
         //
         // NOTE: We intentionally do NOT set 'copy' for transVideoCodecs because
         // that would tell Jellyfin to copy the video. Instead we use a minimal
         // list ('h264') so the server knows it must re-encode everything else.
-        transVideoCodecs = 'h264'; // Force video re-encode to H264
+        tsVideoCodecs = 'h264'; // Force video re-encode to H264
+        fmp4VideoCodecs = 'h264';
     }
 
     const transcodingProfiles = [];
@@ -886,7 +943,7 @@ export function buildJellyfinProfile(options = {}) {
             Container: primaryHlsContainer,
             Type: 'Video',
             AudioCodec: audioCodec,
-            VideoCodec: transVideoCodecs,
+            VideoCodec: primaryHlsContainer === 'mp4' ? fmp4VideoCodecs : tsVideoCodecs,
             Context: 'Streaming',
             Protocol: 'hls',
             // Integer fields — Jellyfin TranscodingProfileDto schema is strict
@@ -965,7 +1022,7 @@ export function buildJellyfinProfile(options = {}) {
                 Container: 'mp4',
                 Type: 'Video',
                 AudioCodec: audioCodec,
-                VideoCodec: transVideoCodecs,
+                VideoCodec: fmp4VideoCodecs,
                 Context: 'Streaming',
                 Protocol: 'hls',
                 MaxAudioChannels: transMaxAudioChannels,
@@ -1078,6 +1135,7 @@ export function buildJellyfinProfile(options = {}) {
         // ---------------------------------------------------------------------
         {
             Type: 'VideoAudio',
+            ...(useNativeEac3Channels && { Codec: audioCodecs.filter((codec) => codec !== 'eac3').join(',') }),
             Conditions: [
                 {
                     Condition: 'LessThanEqual',
@@ -1093,6 +1151,9 @@ export function buildJellyfinProfile(options = {}) {
         // ---------------------------------------------------------------------
         {
             Type: 'Audio',
+            ...(useNativeEac3Channels && {
+                Codec: directAudioCodecsArr.filter((codec) => codec !== 'eac3').join(',')
+            }),
             Conditions: [
                 {
                     Condition: 'LessThanEqual',
@@ -1130,6 +1191,9 @@ export function buildJellyfinProfile(options = {}) {
             ]
         }
     ];
+
+    // Video size limit (see _buildVideoSizeLimitProfiles)
+    codecProfiles.push(..._buildVideoSizeLimitProfiles(caps));
 
     if (enableHEVC) {
         codecProfiles.push({

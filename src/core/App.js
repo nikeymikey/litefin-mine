@@ -28,6 +28,8 @@ import { webAdapter } from '../web/WebAdapter.js';
 import { platformInfo } from '../utils/PlatformInfo.js';
 import { webCodecsProbe } from '../utils/WebCodecsProbe.js';
 import { layoutManager } from '../ui/LayoutManager.js';
+import { cssPruner } from '../utils/CssPruner.js';
+import { compositorKeepAwake } from '../ui/CompositorKeepAwake.js';
 import { isFallbackFont } from '../utils/FallbackFonts.js';
 import { i18n } from '../utils/i18n.js';
 import { syncPlayGroupMenu } from './syncplay/SyncPlayGroupMenu.js';
@@ -177,38 +179,94 @@ function loadPlayerModule() {
 // prewarmed right after boot: fetching it while the home page is still
 // rendering steals CPU and memory from the first paint on TV hardware.
 // Instead it loads when there is a real playback signal:
-//   1. 600ms after the user enters a /details route (strongest predictor of
-//      playback on media-first apps like this one). The grace delay lets
-//      DetailsPage finish its own metadata fetch + backdrop/button render
-//      first - on a 1.0GHz sticker engine, parsing 1.8MB of player JS in the
-//      same tick as the route render shows up as a visible paint stall - and
-//      then loads while the user is reading title/synopsis instead, and
+//   1. After entering a /details route (strongest predictor of playback on
+//      media-first apps like this one): wait for DetailsPage to finish mounting
+//      its rows (details:ready, with a safety fallback) and then gate behind
+//      idleGate.runWhenIdle(..., 1500, 6000) so compiling the 1.4MB player
+//      bundle never collides with Similar/Collections/Seerr DOM construction
+//      or active D-pad scrolling.
 //   2. After a long inactivity window otherwise - schedulePlayerPrewarm() is
 //      re-armed by every remote/keyboard interaction (focus moves, OK,
 //      back presses, route changes), so background chunk reads never compete
 //      with active navigation.
 // ============================================================================
 const PLAYER_PREWARM_IDLE_MS = 12000;
-const DETAILS_PREWARM_DELAY_MS = 600;
+const DETAILS_PREWARM_IDLE_MS = 1500;
+const DETAILS_PREWARM_MAX_WAIT_MS = 6000;
+const DETAILS_READY_FALLBACK_MS = 5000;
+// Primary views (Details, Library) are non-urgent: wait for a genuinely quiet
+// UI after splash dismissal. The router still loads them on demand if the user
+// navigates first, so an unbounded wait is safe.
+const PRIMARY_CHUNK_PREWARM_IDLE_MS = 4000;
 let playerPrewarmTimer = null;
-let detailsPrewarmTimer = null;
+let detailsPrewarmTaskId = null;
+let detailsReadyFallbackTimer = null;
 
 /**
- * Arms the delayed details-entry prewarm window. Debounced per route entry;
- * if playback starts within the window, prewarmPlayerChunk() runs the
- * loading itself (a single import() promise serves both paths).
+ * Cancels any pending details-entry player prewarm timers or idle-gate tasks.
+ */
+function cancelDetailsPrewarm() {
+    if (detailsReadyFallbackTimer) {
+        clearTimeout(detailsReadyFallbackTimer);
+        detailsReadyFallbackTimer = null;
+    }
+    if (detailsPrewarmTaskId) {
+        idleGate.cancel(detailsPrewarmTaskId);
+        detailsPrewarmTaskId = null;
+    }
+}
+
+/**
+ * Arms the idle-gated player chunk prewarm once DetailsPage rows have settled.
+ * Anchors idle tracking so slow row network fetches never consume the quiet window.
+ */
+function armDetailsIdlePrewarm() {
+    if (playerPrewarmPromise) {
+        cancelDetailsPrewarm();
+        return;
+    }
+
+    // Ignore stale details:ready notifications if the user already backed out
+    const currentPath = router.getCurrentPath ? router.getCurrentPath() : '';
+    if (!currentPath.startsWith('/details')) {
+        cancelDetailsPrewarm();
+        return;
+    }
+
+    cancelDetailsPrewarm();
+
+    // Anchor activity to row completion so the full 1500ms quiet window applies
+    // after DOM construction rather than ticking down during async fetches.
+    idleGate.markActivity();
+    detailsPrewarmTaskId = idleGate.runWhenIdle(
+        () => {
+            detailsPrewarmTaskId = null;
+            const activePath = router.getCurrentPath ? router.getCurrentPath() : '';
+            if (!activePath.startsWith('/details')) {
+                return;
+            }
+            prewarmPlayerChunk('details entry');
+        },
+        DETAILS_PREWARM_IDLE_MS,
+        DETAILS_PREWARM_MAX_WAIT_MS
+    );
+}
+
+/**
+ * Arms the deferred details-entry prewarm pipeline. Waits for DetailsPage to
+ * emit 'details:ready' (with a bounded safety fallback) before scheduling the
+ * idle-gated chunk import so player compilation never overlaps row rendering.
  */
 function scheduleDetailsPrewarm() {
     if (playerPrewarmPromise) {
         return;
     }
-    if (detailsPrewarmTimer) {
-        clearTimeout(detailsPrewarmTimer);
-    }
-    detailsPrewarmTimer = setTimeout(() => {
-        detailsPrewarmTimer = null;
-        prewarmPlayerChunk('details entry');
-    }, DETAILS_PREWARM_DELAY_MS);
+    cancelDetailsPrewarm();
+    // Safety fallback in case a details route stalls or fails before emitting details:ready
+    detailsReadyFallbackTimer = setTimeout(() => {
+        detailsReadyFallbackTimer = null;
+        armDetailsIdlePrewarm();
+    }, DETAILS_READY_FALLBACK_MS);
 }
 
 /**
@@ -243,10 +301,7 @@ function prewarmPlayerChunk(reason) {
         clearTimeout(playerPrewarmTimer);
         playerPrewarmTimer = null;
     }
-    if (detailsPrewarmTimer) {
-        clearTimeout(detailsPrewarmTimer);
-        detailsPrewarmTimer = null;
-    }
+    cancelDetailsPrewarm();
     log.info(`Prewarming PlayerPage chunk in background (${reason})...`);
     loadPlayerModule()
         .then(() => log.info('PlayerPage chunk prewarmed in background'))
@@ -497,6 +552,20 @@ class LibraryPage extends Page {
         return false;
     }
 
+    canKeepAlive(destPath) {
+        return !!(this._realInstance && this._realInstance.el && this._realInstance.canKeepAlive(destPath));
+    }
+
+    suspend() {
+        this._suspended = true;
+        if (this._realInstance) this._realInstance.suspend();
+    }
+
+    resume() {
+        this._suspended = false;
+        if (this._realInstance) this._realInstance.resume();
+    }
+
     destroy() {
         this._isDestroyed = true;
         if (this._realInstance && typeof this._realInstance.destroy === 'function') {
@@ -664,6 +733,9 @@ const seerrPersonChunk = createPageChunkLoader(
 const discoverChunk = createPageChunkLoader(
     () => import(/* webpackChunkName: "discover" */ '../pages/DiscoverPage.js')
 );
+const jellyfinHelperDiscoveryChunk = createPageChunkLoader(
+    () => import(/* webpackChunkName: "jellyfin-helper-discovery" */ '../pages/JellyfinHelperDiscoveryPage.js')
+);
 const favoritesChunk = createPageChunkLoader(
     () => import(/* webpackChunkName: "favorites" */ '../pages/FavoritesPage.js')
 );
@@ -801,6 +873,27 @@ class AsyncPageProxy extends Page {
         return false;
     }
 
+    canKeepAlive(destPath) {
+        return !!(this._realInstance && this._realInstance.el && this._realInstance.canKeepAlive(destPath));
+    }
+
+    isKeepAliveFresh() {
+        return !!(
+            this._realInstance &&
+            (typeof this._realInstance.isKeepAliveFresh !== 'function' || this._realInstance.isKeepAliveFresh())
+        );
+    }
+
+    suspend() {
+        this._suspended = true;
+        if (this._realInstance) this._realInstance.suspend();
+    }
+
+    resume() {
+        this._suspended = false;
+        if (this._realInstance) this._realInstance.resume();
+    }
+
     destroy() {
         this._isDestroyed = true;
         if (this._realInstance && typeof this._realInstance.destroy === 'function') {
@@ -880,6 +973,15 @@ class DiscoverPage extends AsyncPageProxy {
 }
 
 /**
+ * Route proxy for JellyfinHelper's personalized Seerr & Trakt Discovery view.
+ */
+class JellyfinHelperDiscoveryPage extends AsyncPageProxy {
+    constructor(options) {
+        super(options, jellyfinHelperDiscoveryChunk);
+    }
+}
+
+/**
  * Route proxy for the user favorites view.
  */
 class FavoritesPage extends AsyncPageProxy {
@@ -942,7 +1044,12 @@ import MobileNav from '../components/MobileNav.js';
 import { logger } from '../utils/Logger.js';
 import { storage } from '../utils/StorageService.js';
 import { PlayerSettings } from '../utils/PlayerSettings.js';
+import { idleGate } from '../utils/IdleGate.js';
 import { debugOverlay } from '../ui/DebugOverlay.js';
+import {
+    scheduleDeferredPerformanceOverlay,
+    scheduleDeferredPerformanceCollector
+} from '../ui/diagnostics/PerformanceDiagnosticLauncher.js';
 import { pluginManager } from '../plugins/PluginManager.js';
 import { focusManager } from '../ui/FocusManager.js';
 import { imageCache } from '../utils/ImageCache.js';
@@ -1048,6 +1155,15 @@ class App {
 
         debugOverlay.init(DEBUG_LOGS, DEBUG_OVERLAY, DEBUG_WIDTH, DEBUG_HEIGHT, DEBUG_POSITION);
 
+        /*
+         * Performance Diagnostic HUD & Profiling Telemetry initialization.
+         * Only evaluates and downloads if explicitly enabled in user settings.
+         * Defers loading to idle callback so critical startup, DOM hydration,
+         * and initial LCP metrics remain completely unperturbed.
+         */
+        scheduleDeferredPerformanceOverlay();
+        scheduleDeferredPerformanceCollector();
+
         // Calculate early-boot telemetry
         // Measures time from HTML <head> parse and browser navigationStart
         const now = Date.now();
@@ -1091,6 +1207,11 @@ class App {
         layoutManager.ensureModernStyles();
         layoutManager.loadThemeStyles(layoutManager.getThemeMode());
 
+        // 3.4. Register global offline and network reachability listeners early
+        // so that connection drops during boot, optimistic restore, or active navigation
+        // are trapped and handled immediately without dropping critical events.
+        this._setupOfflineHandlers();
+
         // 3.5. Initialize translations + auth session in parallel
         // i18n and auth are completely independent — overlapping them saves a round-trip
         const appLanguage = storage.getItem('app_language') || 'en-us';
@@ -1110,6 +1231,23 @@ class App {
         }
 
         document.documentElement.setAttribute('dir', isRtl ? 'rtl' : 'ltr');
+
+        // 3.6.1. Keep inactive look variants (other layouts, themes, tiers, RTL) out
+        // of the style engine; they come back the moment an <html> attribute changes.
+        if (
+            !platformInfo.isLegacyEngine &&
+            platformInfo.layoutTier === 'modern' &&
+            storage.getItem('pref:cssPruning') !== 'false'
+        ) {
+            cssPruner.start();
+        }
+
+        // 3.6.2. Keep the compositor awake while the user navigates: a glide that
+        // starts from an idle compositor misses 2-3 display refreshes on Tizen 9.
+        // Modern-tier TVs only until it is measured on older engines.
+        if (!platformInfo.isLegacyEngine && platformInfo.layoutTier === 'modern' && platformInfo.isTv) {
+            compositorKeepAwake.start();
+        }
 
         // RTL mirror rules are needed only when the resolved direction is rtl.
         // Load the 29KB stylesheet as an async chunk right away so RTL users
@@ -1333,6 +1471,10 @@ class App {
             if (splashHidden) return;
             splashHidden = true;
 
+            // Unlock IdleGate as soon as the splash screen drops so deferred
+            // background tasks only begin their quiet timers post-splash.
+            idleGate.setBootComplete();
+
             // Reveal the sidebar now that the content beneath is ready
             const sidebar = document.getElementById('sidebar-container');
             if (sidebar) {
@@ -1351,10 +1493,40 @@ class App {
             const splash = document.getElementById('app-splash');
             if (splash) {
                 log.info('Hiding initial splash screen');
-                splash.classList.add('fade-out');
-                setTimeout(() => {
+
+                // Idempotent teardown handler: releases explicit compositor hints
+                // (willChange/transform) before detaching #app-splash so no stale
+                // fixed-layer state lingers after initial boot completes.
+                let removed = false;
+                let fallbackTimerId = null;
+
+                const onTransitionEnd = (e) => {
+                    if (e && e.target === splash && e.propertyName === 'opacity') {
+                        cleanupSplash();
+                    }
+                };
+
+                const cleanupSplash = () => {
+                    if (removed) return;
+                    removed = true;
+                    if (fallbackTimerId) {
+                        clearTimeout(fallbackTimerId);
+                        fallbackTimerId = null;
+                    }
+                    if (typeof splash.removeEventListener === 'function') {
+                        splash.removeEventListener('transitionend', onTransitionEnd);
+                    }
+                    // Strip inline promotion properties ahead of DOM removal
+                    splash.style.willChange = 'auto';
+                    splash.style.transform = 'none';
                     if (splash.parentNode) splash.parentNode.removeChild(splash);
-                }, 400); // Matches CSS transition duration
+                };
+
+                if (typeof splash.addEventListener === 'function') {
+                    splash.addEventListener('transitionend', onTransitionEnd);
+                }
+                splash.classList.add('fade-out');
+                fallbackTimerId = setTimeout(cleanupSplash, 420); // Safety bound beyond 400ms opacity transition
             }
 
             // Trigger auto-update check (respects user settings inside)
@@ -1396,22 +1568,33 @@ class App {
             // ====================================================================
             // Staged Background Prewarming
             // ====================================================================
-            // 1. Prewarm primary view chunks (DetailsPage, LibraryPage)
-            //    500ms after splash dismissal so user navigation is instantaneous.
-            //    LiveTv is excluded: like search, settings and all the seerr/
-            //    discover routes it loads strictly on demand through its proxy.
-            setTimeout(() => {
-                log.info('Prewarming primary view chunks (Details, Library)...');
-                Promise.all([loadDetailsPageModule(), loadLibraryPageModule()])
-                    .then(() => log.info('Primary view chunks successfully prewarmed in background'))
-                    .catch((err) => log.warn('Primary view chunks prewarm warning:', err));
-            }, 500);
+            // 1. Prewarm primary view chunks (DetailsPage, LibraryPage) only
+            //    after the user has been idle for 4s. A fixed 500ms timer used
+            //    to fire while users were already scrolling the Home rows, and
+            //    the chunk parse/compile produced 1s+ D-pad stalls on legacy
+            //    Tizen panels. markActivity() anchors the window to splash
+            //    dismissal, so a key pressed during the splash does not count
+            //    as idle time after it.
+            //
+            //    No max wait: if the user keeps navigating, the router's own
+            //    dynamic import loads the chunk on demand anyway.
+            idleGate.markActivity();
+            idleGate.runWhenIdle(
+                () => {
+                    log.info('Prewarming primary view chunks (Details, Library)...');
+                    Promise.all([loadDetailsPageModule(), loadLibraryPageModule()])
+                        .then(() => log.info('Primary view chunks successfully prewarmed in background'))
+                        .catch((err) => log.warn('Primary view chunks prewarm warning:', err));
+                },
+                PRIMARY_CHUNK_PREWARM_IDLE_MS,
+                0
+            );
 
             // 2. Player chunk is intentionally NOT prewarmed here: it used to
             //    fire 1500ms after splash and steal CPU/RAM from HomePage's
             //    first render. See the LAZY PLAYER CHUNK PREWARMING section -
             //    it now triggers on /details entry or a long idle window.
-            if (router.getCurrentPath() !== '/offline') {
+            if (!router.getCurrentPath().startsWith('/offline')) {
                 // Idle prewarm would be pure waste while the offline recovery
                 // page is up (network dead, playback impossible), so only arm
                 // it on real post-login boots. Route changes re-arm it anyway.
@@ -1419,14 +1602,19 @@ class App {
             }
 
             // One-time activity wiring for the lazy player prewarm. Every
-            // interaction resets the idle timer; a details entry is
-            // playback-likely enough to fetch the chunk, after a 600ms grace
-            // period that lets DetailsPage render and paint first.
+            // interaction resets the idle timer; a details entry waits for
+            // DetailsPage row mounting (details:ready) and then runs behind
+            // idleGate so 1.4MB player compilation never stalls active rendering.
+            eventBus.on('details:ready', () => {
+                armDetailsIdlePrewarm();
+            });
             eventBus.on('router:navigate', (event) => {
                 if (event && typeof event.path === 'string' && event.path.startsWith('/details')) {
                     scheduleDetailsPrewarm();
                     return;
                 }
+                // Cancel any pending details-entry prewarm when navigating away
+                cancelDetailsPrewarm();
                 schedulePlayerPrewarm();
             });
             eventBus.on('focus:changed', () => schedulePlayerPrewarm());
@@ -1463,6 +1651,7 @@ class App {
         const fullScreenRoutes = ['/login', '/offline', '/profiles'];
         const isFullScreen =
             fullScreenRoutes.includes(path) ||
+            path.startsWith('/offline') ||
             path.startsWith('/player') ||
             path.startsWith('/slideshow') ||
             path.startsWith('/emulator');
@@ -1547,21 +1736,107 @@ class App {
     }
 
     /**
+     * ========================================================================
+     * GLOBAL OFFLINE AND NETWORK RECOVERY HANDLERS
+     * ========================================================================
+     * Traps all unreachability and network loss signals across the entire app:
+     * - API network errors / timeouts via 'api:offline'
+     * - Auth background session validation failures via 'auth:server-unreachable'
+     * - Native OS / browser hardware network drop events via 'window.offline'
+     * ========================================================================
+     * @private
+     */
+    _setupOfflineHandlers() {
+        // Prevent duplicate listener registration if init is re-invoked
+        if (this._offlineHandlersBound) return;
+        this._offlineHandlersBound = true;
+
+        // Catch low-level API connection failures dispatched by ApiClient
+        eventBus.on('api:offline', (data) => {
+            log.warn('Global handler trapped api:offline event:', data);
+            this._handleServerOffline('api:offline');
+        });
+
+        // Catch auth token background validation unreachability dispatched by AuthManager
+        eventBus.on('auth:server-unreachable', () => {
+            log.warn('Global handler trapped auth:server-unreachable event');
+            this._handleServerOffline('auth:server-unreachable');
+        });
+
+        // Catch native platform / hardware network interface disconnects
+        window.addEventListener('offline', () => {
+            log.warn('Global handler trapped window offline event');
+            this._handleServerOffline('window:offline');
+        });
+    }
+
+    /**
+     * Global offline dispatcher. When the Jellyfin server becomes unreachable,
+     * this captures the user's active page and navigates to the OfflinePage with
+     * the returnUrl preserved in query params and state so that once connectivity
+     * is restored, the user returns automatically to their exact previous location.
+     *
+     * @param {string} source - Source of the offline detection event
+     * @private
+     */
+    _handleServerOffline(source = 'global') {
+        const currentPath = router.getCurrentPath?.() || window.location.hash.slice(1) || '';
+
+        // If the offline page is already active, ignore redundant triggers
+        if (currentPath === '/offline' || currentPath.startsWith('/offline?') || currentPath.startsWith('/offline/')) {
+            return;
+        }
+
+        // When video playback is active in PlayerPage, allow player's dedicated
+        // in-stream auto-recovery HUD and pipeline retry loop to handle the drop
+        if (currentPath.startsWith('/player')) {
+            log.info(
+                `[OfflineCheck] Server offline detected (${source}) during playback; delegating to PlayerPage auto-recovery`
+            );
+            return;
+        }
+
+        // Determine destination return URL upon recovery.
+        // If the path is empty or root '/', resolve to the appropriate entry page.
+        let returnUrl = currentPath;
+        if (!returnUrl || returnUrl === '/') {
+            const sessionCount = state.get('user:sessionCount', 0);
+            const activeUser = auth.getCurrentUser();
+            const activeHasPin = activeUser ? pinManager.hasPin(activeUser.Id) : false;
+            const rememberLastUser = storage.getItem('pref:rememberLastActiveUser') === 'true';
+            const skipProfilesOnce = storage.getItem('litefin:skip_profiles_once') === 'true';
+
+            if (
+                state.get('user:authenticated') &&
+                ((sessionCount > 1 && !rememberLastUser) || activeHasPin) &&
+                !skipProfilesOnce
+            ) {
+                returnUrl = '/profiles';
+            } else if (state.get('user:authenticated')) {
+                returnUrl = '/home';
+            } else {
+                returnUrl = '/login';
+            }
+        }
+
+        log.warn(
+            `[OfflineCheck] Server offline detected via ${source}. Storing returnUrl: "${returnUrl}" and navigating to /offline`
+        );
+
+        // Update server connectivity state flags
+        state.set('server:connected', false);
+        state.set('server:offline', true);
+        state.set('offline:returnPath', returnUrl);
+
+        // Replace route with /offline, encoding returnUrl into query param for persistence across reloads
+        router.navigate(`/offline?returnUrl=${encodeURIComponent(returnUrl)}`, { replace: true });
+    }
+
+    /**
      * Setup global event handlers
      * @private
      */
     _setupEventHandlers() {
-        // Optimistic session restore: if background token verification finds
-        // the server unreachable, route to the OfflinePage exactly like the
-        // old pre-route reachability check did. Registered here (before
-        // auth.init() resolves) so the event can never race the listener.
-        eventBus.on('auth:server-unreachable', () => {
-            if (window.location.hash.replace(/^#/, '') !== '/offline') {
-                log.info('Server unreachable after optimistic restore — routing to OfflinePage');
-                router.navigate('/offline', { replace: true });
-            }
-        });
-
         // Listen for OSD track menu bg opacity changes
         eventBus.on('pref:osdTrackMenuBgOpacity', (value) => {
             document.documentElement.style.setProperty('--osd-track-menu-bg-opacity', (value / 100).toFixed(2));
@@ -1652,6 +1927,8 @@ class App {
                 // Reopen WebSocket when app becomes visible again
                 // This makes user appear online again without re-login
                 if (state.get('user:authenticated')) {
+                    // Proactively wake a sleeping server on foreground resume
+                    api.maybeSendSpeculativeWol?.('app-resume');
                     api.openWebSocket();
                 }
 
@@ -2219,6 +2496,7 @@ class App {
         router.register('/person/:id', PersonPage);
         router.register('/search', SearchPage);
         router.register('/discover', DiscoverPage);
+        router.register('/jellyfin-helper/discovery', JellyfinHelperDiscoveryPage);
         router.register('/favorites', FavoritesPage);
         router.register('/settings', SettingsPage);
         router.register('/livetv', LiveTvPage);
@@ -2268,7 +2546,8 @@ class App {
                 if (isOffline) {
                     // Saved session exists but server is unreachable
                     log.info('Initial route: Server is offline, navigating to OfflinePage');
-                    router.navigate('/offline', { replace: true });
+                    const returnPath = state.get('offline:returnPath') || (sessionCount > 1 ? '/profiles' : '/home');
+                    router.navigate(`/offline?returnUrl=${encodeURIComponent(returnPath)}`, { replace: true });
                 } else if (
                     isAuthenticated &&
                     ((sessionCount > 1 && !rememberLastUser) || activeHasPin) &&

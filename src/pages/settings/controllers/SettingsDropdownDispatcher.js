@@ -41,17 +41,24 @@ export class SettingsDropdownDispatcher {
     }
 
     /**
-     * Binds click listeners to all dropdown selector buttons in the settings view.
+     * Attaches click handlers to all settings dropdown buttons inside the page
+     * or a dynamically mounted deferred container.
      * Restricts query to elements with data-id to avoid intercepting action buttons.
+     * @param {HTMLElement|null} [root=null] Optional container scope for incremental mounting
      */
-    bindDropdownEvents() {
-        const selectButtons = this.page.$$('.select-btn');
+    bindDropdownEvents(root = null) {
+        // Limit selector query to the newly mounted container when progressively mounting chunks
+        const selectButtons = root ? Array.from(root.querySelectorAll('.select-btn')) : this.page.$$('.select-btn');
         if (!selectButtons || !selectButtons.length) return;
 
-        // Iterate through all rendered dropdown elements
+        // Attach click listener to each dropdown button idempotently so incremental mounts never double-bind
         selectButtons.forEach((btn) => {
-            const id = btn.dataset.id;
+            if (btn.dataset?.dropdownBound === 'true') return;
+            const id = btn.dataset?.id;
             if (!id) return;
+
+            // Mark button as wired before registering listener
+            btn.dataset.dropdownBound = 'true';
 
             btn.addEventListener('click', async () => {
                 let options = [];
@@ -120,6 +127,22 @@ export class SettingsDropdownDispatcher {
             if (settingConfig.key === 'debug_width') debugOverlay.setWidth(newValue);
             else if (settingConfig.key === 'debug_height') debugOverlay.setHeight(newValue);
             else if (settingConfig.key === 'debug_position') debugOverlay.setPosition(newValue);
+            else if (settingConfig.key === 'debug_perf_mode') {
+                /*
+                 * Forward layout mode change to performance overlay instance if loaded.
+                 * Dynamic import guarantees no overhead if overlay is dormant.
+                 */
+                import('../../../ui/diagnostics/PerformanceDiagnosticOverlay.js')
+                    .then(({ performanceOverlay }) => performanceOverlay.setMode(newValue))
+                    .catch(() => {});
+            } else if (settingConfig.key === 'debug_perf_position') {
+                /*
+                 * Forward viewport anchor update to active performance overlay.
+                 */
+                import('../../../ui/diagnostics/PerformanceDiagnosticOverlay.js')
+                    .then(({ performanceOverlay }) => performanceOverlay.setPosition(newValue))
+                    .catch(() => {});
+            }
         }
 
         log.debug(`Setting ${id} saved: ${newValue}`);
@@ -146,7 +169,8 @@ export class SettingsDropdownDispatcher {
             'sidebar-selected-color-select': () => layoutManager.setSidebarSelectedColor(newValue),
             'sidebar-unselected-color-select': () => layoutManager.setSidebarUnselectedColor(newValue),
             'sidebar-logo-color-select': () => layoutManager.setSidebarLogoColor(newValue),
-            'sidebar-icon-shadows-select': () => layoutManager.setSidebarIconShadows(newValue === 'shadow' || newValue === 'true'),
+            'sidebar-icon-shadows-select': () =>
+                layoutManager.setSidebarIconShadows(newValue === 'shadow' || newValue === 'true'),
             'osd-button-style-select': () => layoutManager.setOsdButtonStyle(newValue),
             'osd-focus-border-style-select': () => layoutManager.setOsdFocusBorderStyle(newValue),
             'osd-button-shape-select': () => layoutManager.setOsdButtonShape(newValue),
@@ -187,6 +211,19 @@ export class SettingsDropdownDispatcher {
             state.delete('home:pageCache');
         }
 
+        // --------------------------------------------------------------------
+        // The number of recommendation rows changes the Home row structure.
+        // Invalidate Home page cache and update Home layout editor UI immediately
+        // so new or removed recommendation row items reflect in the editor right away.
+        // --------------------------------------------------------------------
+        if (settingConfig.key === 'pref:recommendationRowCount') {
+            state.delete('home:pageCache');
+            if (this.page.homeTab && typeof this.page.homeTab.setupHomeLayoutUI === 'function') {
+                this.page.homeTab.setupHomeLayoutUI();
+                focusManager.invalidateCache('settings-content');
+            }
+        }
+
         // Library paging and layout cache invalidations
         if (settingConfig.key === 'pref:libraryPageSize') {
             state.clearByPrefix('library:state');
@@ -218,9 +255,14 @@ export class SettingsDropdownDispatcher {
 
         // Trigger hard reload for structural application layout changes
         const RELOAD_KEYS = new Set([
-            'pref:mediaRowsLayout', 'pref:loginPageLayout', 'layout_direction',
-            'app_language', 'pref:classicCardSizeScale', 'pref:modernCardSizeScale',
-            'pref:expandedCardSizeScale', 'pref:modernPostersCardSizeScale'
+            'pref:mediaRowsLayout',
+            'pref:loginPageLayout',
+            'layout_direction',
+            'app_language',
+            'pref:classicCardSizeScale',
+            'pref:modernCardSizeScale',
+            'pref:expandedCardSizeScale',
+            'pref:modernPostersCardSizeScale'
         ]);
         if (RELOAD_KEYS.has(settingConfig.key) && typeof this.page._triggerHardReload === 'function') {
             this.page._triggerHardReload();
@@ -232,7 +274,12 @@ export class SettingsDropdownDispatcher {
 
         if (id === 'screensaver-type-select') {
             const isBackdrop = newValue === 'backdrop';
-            ['screensaver-dim-item', 'screensaver-hide-text-item', 'screensaver-include-music-item'].forEach((itemId) => {
+            [
+                'screensaver-dim-item',
+                'screensaver-hide-text-item',
+                'screensaver-use-logo-item',
+                'screensaver-include-music-item'
+            ].forEach((itemId) => {
                 const el = document.getElementById(itemId);
                 if (el) el.classList.toggle('hidden', !isBackdrop);
             });
@@ -256,8 +303,11 @@ export class SettingsDropdownDispatcher {
         if (colsBtn && typeof this.page._getLibraryColumnOptionsForMode === 'function') {
             const newColOptions = this.page._getLibraryColumnOptionsForMode(newValue);
             const savedForNewMode = storage.getItem(`pref:defaultLibraryGridColumns:${newValue}`);
-            const defaultColsForMode = { poster: '7', 'small-poster': '9', thumb: '4', banner: '3', list: '1' }[newValue] || '7';
-            const selectedCol = newColOptions.some((o) => o.value === String(savedForNewMode)) ? String(savedForNewMode) : defaultColsForMode;
+            const defaultColsForMode =
+                { poster: '7', 'small-poster': '9', thumb: '4', banner: '3', list: '1' }[newValue] || '7';
+            const selectedCol = newColOptions.some((o) => o.value === String(savedForNewMode))
+                ? String(savedForNewMode)
+                : defaultColsForMode;
             colsBtn.dataset.options = JSON.stringify(newColOptions);
             colsBtn.dataset.value = selectedCol;
             const colLabel = colsBtn.querySelector('.btn-label');
@@ -335,11 +385,23 @@ export class SettingsDropdownDispatcher {
 
         // Flush hardware capabilities cache when codec parameters alter
         const CLEAR_CAPS_KEYS = new Set([
-            'maxResolution', 'maxBitrateInternet', 'pgsPlaybackMode',
-            'webosSegmentLength', 'tizenSegmentLength', 'html5SegmentLength',
-            'enableHEVC', 'enableAV1', 'enableVP9', 'enableHDR',
-            'enableDolbyVision', 'enableDts', 'enableTrueHd',
-            'enableEac3', 'enableMp2', 'transcodeAudioCodec', 'forceDirectPlay'
+            'maxResolution',
+            'maxBitrateInternet',
+            'pgsPlaybackMode',
+            'webosSegmentLength',
+            'tizenSegmentLength',
+            'html5SegmentLength',
+            'enableHEVC',
+            'enableAV1',
+            'enableVP9',
+            'enableHDR',
+            'enableDolbyVision',
+            'enableDts',
+            'enableTrueHd',
+            'enableEac3',
+            'enableMp2',
+            'transcodeAudioCodec',
+            'forceDirectPlay'
         ]);
         if (CLEAR_CAPS_KEYS.has(settingConfig.key)) {
             clearCapabilitiesCache();
@@ -374,13 +436,14 @@ export class SettingsDropdownDispatcher {
         if (id === 'subtitle-bg-select') {
             const opacityContainer = document.getElementById('subtitle-bg-opacity-container');
             if (opacityContainer) {
-                opacityContainer.style.display = (newValue === 'transparent' || newValue === 'none') ? 'none' : '';
+                opacityContainer.style.display = newValue === 'transparent' || newValue === 'none' ? 'none' : '';
                 focusManager.invalidateCache('settings-content');
             }
         }
 
         if (id === 'subtitle-position-select' || id === 'subtitle-size-select') {
-            const elId = id === 'subtitle-position-select' ? 'subtitle-custom-pos-container' : 'subtitle-custom-size-container';
+            const elId =
+                id === 'subtitle-position-select' ? 'subtitle-custom-pos-container' : 'subtitle-custom-size-container';
             const targetContainer = document.getElementById(elId);
             if (targetContainer) {
                 targetContainer.style.display = newValue === 'custom' ? '' : 'none';

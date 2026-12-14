@@ -18,6 +18,7 @@ import { eventBus } from '../core/EventBus.js';
 import { state } from '../core/StateManager.js';
 import { focusManager } from '../ui/FocusManager.js';
 import { imageService } from '../utils/ImageService.js';
+import { platformInfo } from '../utils/PlatformInfo.js';
 
 import FavoriteButton from '../components/FavoriteButton.js';
 import { seerr } from '../api/seerrClient.js';
@@ -46,6 +47,7 @@ import { MediaHelper } from '../player/core/MediaHelper.js';
 import { lazyLoader } from '../utils/LazyLoader.js';
 import { prewarmManager } from '../player/core/PrewarmManager.js';
 import { VirtualCardRow } from '../components/VirtualCardRow.js';
+import { scrollController } from '../ui/ScrollController.js';
 import { logger } from '../utils/Logger.js';
 import { toast } from '../ui/Toast.js';
 import { i18n } from '../utils/i18n.js';
@@ -56,13 +58,14 @@ import { storage } from '../utils/StorageService.js';
 import { languageManager } from '../utils/LanguageManager.js';
 import { formatDate } from '../utils/TimeUtils.js';
 import { themeSongPlayer } from '../utils/ThemeSongPlayer.js';
-import { detailsIcons } from '../utils/Icons.js';
+import { detailsIcons, settingsIcons } from '../utils/Icons.js';
 import {
     escapeHtml,
     getOverviewClampClass,
     shouldAlwaysShowOverviewButton,
     getOverviewButtonText
 } from '../utils/Utils.js';
+import { animeMarkerService } from '../utils/AnimeMarkerService.js';
 
 const log = logger.create('DetailsPage');
 
@@ -75,6 +78,7 @@ class DetailsPage extends Page {
         this._nextUp = null;
         this._seasons = null;
         this._episodes = null;
+        this._seriesMarkers = null;
         this._people = null;
 
         this._similar = null;
@@ -114,7 +118,7 @@ class DetailsPage extends Page {
      */
     _renderMediaCard(item, isLandscape, type, options = {}) {
         // Resolve contextType string cleanly so Page.js receives a valid string rather than an options Object
-        const contextType = typeof options === 'string' ? options : (options?.contextType || 'details-row');
+        const contextType = typeof options === 'string' ? options : options?.contextType || 'details-row';
         return super._renderMediaCard(item, isLandscape, type, contextType);
     }
 
@@ -514,6 +518,28 @@ class DetailsPage extends Page {
             };
             eventBus.on('remote:userdatachanged', this._onRemoteUserDataChanged);
 
+            // ----------------------------------------------------------------
+            // Subscribe to background anime companion marker resolution
+            // ----------------------------------------------------------------
+            // Ensures episode badges (Filler, Mixed, Audio tracks) update automatically
+            // in the active view as soon as companion markers finish loading over the network
+            // ----------------------------------------------------------------
+            this._markerUnsub = animeMarkerService.onMarkersLoaded((loadedSeriesId, markers) => {
+                if (this._isDestroyed) return;
+                const currentSeriesId =
+                    this._item?.Type === 'Series'
+                        ? this._itemId
+                        : this._item?.SeriesId || this._item?.ParentId || this._parentSeries?.Id;
+                if (!currentSeriesId) return;
+                if (
+                    animeMarkerService.normalizeId(currentSeriesId) === animeMarkerService.normalizeId(loadedSeriesId)
+                ) {
+                    this._seriesMarkers = markers;
+                    this._updateHeroAnimeBadges();
+                    this._updateEpisodeBadges();
+                }
+            });
+
             // Translate static UI labels
             i18n.translateDOM(this.el);
 
@@ -523,6 +549,16 @@ class DetailsPage extends Page {
             // Mark the page as rendered, fulfilling the Promise for NavigationState
             // to restore scroll/focus natively
             this.markReady();
+
+            // Notify App once the post-render frame settles so deferred player
+            // chunk prewarming waits until all secondary rows have mounted.
+            if (this._isMounted) {
+                requestAnimationFrame(() => {
+                    if (this._isMounted) {
+                        eventBus.emit('details:ready', { itemId: this._itemId });
+                    }
+                });
+            }
 
             // ----------------------------------------------------------------
             // Auto-chain check: did we just return from a local trailer that
@@ -900,6 +936,16 @@ class DetailsPage extends Page {
                 requestedFields.push('People');
             }
 
+            // When the card rating badge feature is on, the Similar and other secondary
+            // card rows on this page also display rating badges — but those rows fetch
+            // their own items. The primary item detail itself already carries
+            // CommunityRating/CriticRating by default from the server when it's stored;
+            // requesting them explicitly here is harmless and ensures they're present
+            // even on servers that strip unrequested fields.
+            if (storage.getItem('pref:cardRatingsEnabled') === 'true') {
+                requestedFields.push('CommunityRating', 'CriticRating');
+            }
+
             // 2. Query fresh item details directly from server
             const item = await api.getItem(this._itemId, {
                 Fields: requestedFields.join(',')
@@ -1021,6 +1067,7 @@ class DetailsPage extends Page {
         if (providersContainer) providersContainer.classList.add('hidden');
         this.setLoading(true);
         this._hasEnteredEpisodesGrid = false;
+        this._seriesMarkers = null;
 
         try {
             // ────────────────────────────────────────────────────────────────────────
@@ -1035,6 +1082,7 @@ class DetailsPage extends Page {
             const hideCast = storage.getItem('pref:hideCastSection') === 'true';
 
             const requestedFields = [
+                'SeriesId',
                 'MediaStreams',
                 'MediaSources',
                 'Overview',
@@ -1075,6 +1123,16 @@ class DetailsPage extends Page {
                 if (!requestedFields.includes('People')) {
                     requestedFields.push('People');
                 }
+            }
+
+            // When the card rating badge feature is on, the Similar and other secondary
+            // card rows on this page also display rating badges — but those rows fetch
+            // their own items. The primary item detail itself already carries
+            // CommunityRating/CriticRating by default from the server when it's stored;
+            // requesting them explicitly here is harmless and ensures they're present
+            // even on servers that strip unrequested fields.
+            if (storage.getItem('pref:cardRatingsEnabled') === 'true') {
+                requestedFields.push('CommunityRating', 'CriticRating');
             }
 
             const userPromise = state.get('user:data') ? Promise.resolve(state.get('user:data')) : api.getCurrentUser();
@@ -1561,8 +1619,9 @@ class DetailsPage extends Page {
                 tag: item.ImageTags.Primary
             });
 
-            // Resolve Poster BlurHash
-            const isBlurHashDisabled = storage.getItem('litefin:disableBlurhash') === 'true';
+            // Resolve Poster BlurHash (defaults to disabled on c26 / ancient Chrome)
+            const blurhashPref = storage.getItem('litefin:disableBlurhash');
+            const isBlurHashDisabled = blurhashPref !== null ? blurhashPref === 'true' : platformInfo.isAncientChrome;
             let posterBlurHash = '';
             if (!isBlurHashDisabled && item.ImageBlurHashes?.Primary) {
                 const keys = Object.keys(item.ImageBlurHashes.Primary);
@@ -1705,6 +1764,34 @@ class DetailsPage extends Page {
     }
 
     async _loadSecondaryContent() {
+        // Resolve target series identifier for anime content markers and audio classifications
+        const seriesId = this._item.Type === 'Series' ? this._itemId : this._item.SeriesId || this._item.ParentId;
+
+        // ---------------------------------------------------------------------
+        // Anime Markers & Content Badges Query (Opt-In Feature)
+        // ---------------------------------------------------------------------
+        // Check details page user settings prior to fetching companion metadata
+        // ---------------------------------------------------------------------
+        const showDetailsContent = storage.getItem('pref:detailsShowAnimeContentBadges') === 'true';
+        const showDetailsAudio = storage.getItem('pref:detailsShowAudioBadges') === 'true';
+
+        if (seriesId && (showDetailsContent || showDetailsAudio)) {
+            // First check memory cache synchronously so initial renders have markers immediately
+            this._seriesMarkers = animeMarkerService.getCachedSeriesMarkers(seriesId);
+
+            // Fetch series markers in background and update DOM when resolved
+            animeMarkerService
+                .fetchSeriesMarkers(seriesId)
+                .then((markers) => {
+                    if (markers) {
+                        this._seriesMarkers = markers;
+                        this._updateHeroAnimeBadges();
+                        this._updateEpisodeBadges();
+                    }
+                })
+                .catch(() => {});
+        }
+
         // Load additional data based on type
         if (this._item.Type === 'Series') {
             /*
@@ -2086,7 +2173,9 @@ class DetailsPage extends Page {
             const response = await api.getItems({
                 ParentId: this._itemId,
                 Recursive: false,
-                Fields: 'ProductionYear,PrimaryImageAspectRatio',
+                // Append rating fields when card rating badges are enabled, so collection
+                // grid cards can render the on-artwork rating badge without a re-fetch.
+                Fields: `ProductionYear,PrimaryImageAspectRatio${storage.getItem('pref:cardRatingsEnabled') === 'true' ? ',CommunityRating,CriticRating' : ''}`,
                 SortBy: sortBy,
                 SortOrder: 'Ascending',
                 Limit: 300
@@ -2244,6 +2333,7 @@ class DetailsPage extends Page {
 
         if (!this._virtualRows) this._virtualRows = {};
         this._virtualRows[focusSectionName] = virtualRow;
+        this._warmVirtualRow(virtualRow);
 
         lazyLoader.observe(list);
 
@@ -2351,6 +2441,29 @@ class DetailsPage extends Page {
         });
 
         this._updateLeaveDown(upwardLink, focusSectionName);
+    }
+
+    /**
+     * Builds a virtual row's full card window while nothing scrolls, instead of on the
+     * first press into the row: building it there made that key press take 35-55 ms on
+     * a Samsung Tizen 9 TV (one or two extra repeated frames per first visit to a row).
+     * One row per idle moment; rows that were removed in the meantime are skipped.
+     * @param {VirtualCardRow} virtualRow
+     * @private
+     */
+    _warmVirtualRow(virtualRow) {
+        if (!this._rowWarmQueue) this._rowWarmQueue = [];
+        this._rowWarmQueue.push(virtualRow);
+        if (this._cancelRowWarm) return;
+        const warmNext = () => {
+            this._cancelRowWarm = null;
+            const row = this._rowWarmQueue && this._rowWarmQueue.shift();
+            if (!row) return;
+            if (row.track && row.track.isConnected) row._updateWindow(row.currentIndex);
+            if (this._rowWarmQueue && this._rowWarmQueue.length > 0)
+                this._cancelRowWarm = scrollController.whenIdle(warmNext);
+        };
+        this._cancelRowWarm = scrollController.whenIdle(warmNext);
     }
 
     _renderCollectionRow(sectionId, listId, items, leaveUpTarget, isLandscape = false, cardType = 'poster') {
@@ -3100,6 +3213,80 @@ class DetailsPage extends Page {
         return `<div class="details-tech-row">${pills.join('')}</div>`;
     }
 
+    /**
+     * Renders anime content and audio classification badges for the details hero header.
+     * Evaluates user preferences 'pref:detailsShowAnimeContentBadges' and 'pref:detailsShowAudioBadges'.
+     *
+     * @returns {string} HTML markup for the hero anime badges container
+     */
+    _renderHeroAnimeBadges() {
+        // Read user toggles for details page badges
+        const showContent = storage.getItem('pref:detailsShowAnimeContentBadges') === 'true';
+        const showAudio = storage.getItem('pref:detailsShowAudioBadges') === 'true';
+
+        // Return hidden container if both toggles are inactive
+        if (!showContent && !showAudio) {
+            return '<span id="details-hero-anime-pills" class="meta-item anime-pills-row details-hero-anime-pills" style="display: none;"></span>';
+        }
+
+        // Query applicable pills for current details item (Episode, Series, Season, or Movie)
+        const pills = animeMarkerService.getItemPills(this._item, this._seriesMarkers, {
+            showContentBadges: showContent,
+            showAudioBadges: showAudio,
+            includeCanon: true
+        });
+
+        // Generate capsule HTML markup
+        const pillsHtml = pills.length > 0 ? animeMarkerService.renderPillsHtml(pills, { compact: false }) : '';
+
+        // Maintain mounted container element for dynamic background updates
+        const displayStyle = pills.length > 0 ? '' : 'style="display: none;"';
+        return `<span id="details-hero-anime-pills" class="meta-item anime-pills-row details-hero-anime-pills" ${displayStyle}>${pillsHtml}</span>`;
+    }
+
+    /**
+     * Updates the hero header anime badges container in the active DOM once markers finish resolving.
+     */
+    _updateHeroAnimeBadges() {
+        const container = this.$('#details-hero-anime-pills');
+        const showContent = storage.getItem('pref:detailsShowAnimeContentBadges') === 'true';
+        const showAudio = storage.getItem('pref:detailsShowAudioBadges') === 'true';
+
+        // Suppress display if user has disabled both settings
+        if (!showContent && !showAudio) {
+            if (container) container.style.display = 'none';
+            return;
+        }
+
+        // Resolve pills with updated marker cache
+        const pills = animeMarkerService.getItemPills(this._item, this._seriesMarkers, {
+            showContentBadges: showContent,
+            showAudioBadges: showAudio,
+            includeCanon: true
+        });
+
+        // Patch live DOM element
+        if (container) {
+            if (pills.length > 0) {
+                container.innerHTML = animeMarkerService.renderPillsHtml(pills, { compact: false });
+                container.style.display = '';
+            } else {
+                container.textContent = '';
+                container.style.display = 'none';
+            }
+        } else if (pills.length > 0) {
+            // Fallback insertion into metadata row if container was not previously rendered
+            const metaRow = this.$('.details-meta-row');
+            if (metaRow) {
+                const pillsHtml = animeMarkerService.renderPillsHtml(pills, { compact: false });
+                metaRow.insertAdjacentHTML(
+                    'beforeend',
+                    `<span id="details-hero-anime-pills" class="meta-item anime-pills-row details-hero-anime-pills">${pillsHtml}</span>`
+                );
+            }
+        }
+    }
+
     _renderHeroText() {
         const item = this._item;
 
@@ -3317,10 +3504,14 @@ class DetailsPage extends Page {
             techHtml = this._renderTechnicalDetails();
         }
 
+        // Render anime content and audio classification badges for hero header
+        const heroAnimeBadgesHtml = this._renderHeroAnimeBadges();
+
         // Finish appending standard metadata row and technical specifications.
         heroHtml += `
             <div class="details-meta-row">
                 ${metaHtml}
+                ${heroAnimeBadgesHtml}
             </div>
             ${techHtml}
         `;
@@ -3869,17 +4060,22 @@ class DetailsPage extends Page {
             // on the /Shows/NextUp endpoint, so we fall back to querying the first
             // unplayed episode of the series via /Items, which matches NextUp logic.
             if (api.isEmby()) {
-                // Fetch the oldest unplayed episode of this series.
-                response = await api.getItems({
+                // Fetch the oldest unplayed episode of this series, or allow watched episodes when rewatching is enabled.
+                const embyParams = {
                     ParentId: seriesId,
                     Recursive: true,
                     IncludeItemTypes: 'Episode',
                     Limit: 1,
-                    Filters: 'IsUnplayed',
                     SortBy: 'ParentIndexNumber,IndexNumber',
                     // Request all necessary fields for rendering the next up card.
-                    Fields: 'Overview,RunTimeTicks,CommunityRating,PremiereDate,IndexNumber,ParentIndexNumber,SeriesThumbImageTag,ParentThumbImageTag,BackdropImageTags,ParentBackdropImageTags'
-                });
+                    // Include SeriesPrimaryImageTag for reliable fallback to the series poster if thumbnails are missing.
+                    // CriticRating is appended when card rating badges are enabled.
+                    Fields: `Overview,RunTimeTicks,CommunityRating,PremiereDate,IndexNumber,ParentIndexNumber,SeriesPrimaryImageTag,SeriesThumbImageTag,ParentThumbImageTag,BackdropImageTags,ParentBackdropImageTags${storage.getItem('pref:cardRatingsEnabled') === 'true' ? ',CriticRating' : ''}`
+                };
+                if (!PlayerSettings.get('enableRewatchingInNextUp')) {
+                    embyParams.Filters = 'IsUnplayed';
+                }
+                response = await api.getItems(embyParams);
             } else {
                 // For Jellyfin, use the standard NextUp endpoint which filters by SeriesId correctly.
                 response = await api.getNextUp({ SeriesId: seriesId, Limit: 1 });
@@ -3996,9 +4192,33 @@ class DetailsPage extends Page {
                     endsAtText = i18n.t('EndsAtValue', [timeString]);
                 }
 
+                // -------------------------------------------------------------
+                // Resolve Anime Content & Audio Badges for Next Up Row
+                // -------------------------------------------------------------
+                // Evaluates user settings for details page content & audio badges
+                // -------------------------------------------------------------
+                const showContent = storage.getItem('pref:detailsShowAnimeContentBadges') === 'true';
+                const showAudio = storage.getItem('pref:detailsShowAudioBadges') === 'true';
+                const pills =
+                    showContent || showAudio
+                        ? animeMarkerService.getEpisodePills(ep, this._seriesMarkers, {
+                              series: this._item,
+                              showContentBadges: showContent,
+                              showAudioBadges: showAudio
+                          })
+                        : [];
+                const animePillsHtml =
+                    pills.length > 0 ? animeMarkerService.renderPillsHtml(pills, { compact: true }) : '';
+
+                const targetSeriesId =
+                    ep.SeriesId ||
+                    this._item?.SeriesId ||
+                    (this._item?.Type === 'Series' ? this._item.Id : this._item?.Id);
+                const seriesIdAttr = targetSeriesId ? animeMarkerService.normalizeId(targetSeriesId) : '';
+
                 html += `
                     <div class="episode-row">
-                        <button class="episode-row-card media-card" data-episode-id="${ep.Id}" data-item-id="${ep.Id}" tabindex="0">
+                        <button class="episode-row-card media-card" data-episode-id="${ep.Id}" data-item-id="${ep.Id}" data-series-id="${seriesIdAttr}" tabindex="0">
                             <div class="episode-row-thumb">
                                 <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-src="${imgUrl}" alt="" class="lazy">
                                 ${playedBadgeHtml}
@@ -4011,6 +4231,7 @@ class DetailsPage extends Page {
                                     ${showRating ? `<span class="episode-row-rating">${detailsIcons.ratingStar}${ep.CommunityRating.toFixed(1)}</span>` : ''}
                                     ${runtimeText ? `<span>${runtimeText}</span>` : ''}
                                     ${endsAtText ? `<span>${endsAtText}</span>` : ''}
+                                    ${animePillsHtml}
                                 </div>
                                 <div class="episode-row-overview">${ep.Overview || ''}</div>
                             </div>
@@ -4101,6 +4322,23 @@ class DetailsPage extends Page {
         const cached = state.get(cacheKey);
         if (cached) {
             this._episodes = cached;
+            // Query anime markers if user has enabled details content or audio badges
+            const showContent = storage.getItem('pref:detailsShowAnimeContentBadges') === 'true';
+            const showAudio = storage.getItem('pref:detailsShowAudioBadges') === 'true';
+            const shouldFetch = showContent || showAudio;
+
+            if (!this._seriesMarkers && seriesId && shouldFetch) {
+                animeMarkerService
+                    .fetchSeriesMarkers(seriesId)
+                    .then((markers) => {
+                        if (markers) {
+                            this._seriesMarkers = markers;
+                            this._updateHeroAnimeBadges();
+                            this._renderEpisodes();
+                        }
+                    })
+                    .catch(() => {});
+            }
             if (this._episodes.length > 0) {
                 this._renderEpisodes();
                 if (!this._nextUp || this._nextUp.length === 0) {
@@ -4112,7 +4350,26 @@ class DetailsPage extends Page {
         }
 
         try {
-            const response = await api.getEpisodes(seriesId, { SeasonId: seasonId });
+            // Check memory cache synchronously prior to async network invocation
+            if (!this._seriesMarkers && seriesId) {
+                this._seriesMarkers = animeMarkerService.getCachedSeriesMarkers(seriesId);
+            }
+
+            // -----------------------------------------------------------------
+            // Fetch Episodes & Optional Anime Marker Metadata Concurrently
+            // -----------------------------------------------------------------
+            // Queries companion anime classifications only if user opted in
+            // -----------------------------------------------------------------
+            const showContent = storage.getItem('pref:detailsShowAnimeContentBadges') === 'true';
+            const showAudio = storage.getItem('pref:detailsShowAudioBadges') === 'true';
+            const shouldFetch = showContent || showAudio;
+
+            const [response, markers] = await Promise.all([
+                api.getEpisodes(seriesId, { SeasonId: seasonId }),
+                seriesId && shouldFetch
+                    ? animeMarkerService.fetchSeriesMarkers(seriesId).catch(() => null)
+                    : Promise.resolve(null)
+            ]);
             this._episodes = response.Items || [];
 
             // Reconcile episodes list with authoritative client state
@@ -4120,6 +4377,13 @@ class DetailsPage extends Page {
                 for (const ep of this._episodes) {
                     this._reconcileItemWithLastStopped(ep);
                 }
+            }
+
+            // Store resolved markers in page instance state
+            if (markers) {
+                this._seriesMarkers = markers;
+            } else if (!this._seriesMarkers && seriesId) {
+                this._seriesMarkers = animeMarkerService.getCachedSeriesMarkers(seriesId);
             }
 
             state.set(cacheKey, this._episodes);
@@ -4199,9 +4463,32 @@ class DetailsPage extends Page {
                         endsAtText = i18n.t('EndsAtValue', [timeString]);
                     }
 
+                    // ---------------------------------------------------------
+                    // Extract Content Markers (Filler, Mixed, Recap) & Audio Track Pills
+                    // ---------------------------------------------------------
+                    // Evaluated according to details page content and audio settings
+                    // ---------------------------------------------------------
+                    const showContent = storage.getItem('pref:detailsShowAnimeContentBadges') === 'true';
+                    const showAudio = storage.getItem('pref:detailsShowAudioBadges') === 'true';
+                    const animePills =
+                        showContent || showAudio
+                            ? animeMarkerService.getEpisodePills(ep, this._seriesMarkers, {
+                                  series: this._item,
+                                  showContentBadges: showContent,
+                                  showAudioBadges: showAudio
+                              })
+                            : [];
+                    const animePillsHtml = animePills.length > 0 ? animeMarkerService.renderPillsHtml(animePills) : '';
+
+                    const targetSeriesId =
+                        ep.SeriesId ||
+                        this._item?.SeriesId ||
+                        (this._item?.Type === 'Series' ? this._item.Id : this._item?.Id);
+                    const seriesIdAttr = targetSeriesId ? animeMarkerService.normalizeId(targetSeriesId) : '';
+
                     html += `
                         <div class="episode-row">
-                            <button class="episode-row-card media-card" data-episode-id="${ep.Id}" data-item-id="${ep.Id}" tabindex="0">
+                            <button class="episode-row-card media-card" data-episode-id="${ep.Id}" data-item-id="${ep.Id}" data-series-id="${seriesIdAttr}" tabindex="0">
                                 <div class="episode-row-thumb">
                                     <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-src="${imgUrl}" alt="" class="lazy">
                                     ${playedBadgeHtml}
@@ -4214,6 +4501,7 @@ class DetailsPage extends Page {
                                         ${showRating ? `<span class="episode-row-rating">${detailsIcons.ratingStar}${ep.CommunityRating.toFixed(1)}</span>` : ''}
                                         ${runtimeText ? `<span>${runtimeText}</span>` : ''}
                                         ${endsAtText ? `<span>${endsAtText}</span>` : ''}
+                                        ${animePillsHtml}
                                     </div>
                                     <p class="episode-row-overview">${ep.Overview || ''}</p>
                                 </div>
@@ -4291,6 +4579,7 @@ class DetailsPage extends Page {
                     limit: 60,
                     moreUrl: `/library/all?parentId=${this._itemId}&includeItemTypes=Episode&viewModeIndex=2`,
                     isLandscape: true,
+                    seriesMarkers: this._seriesMarkers,
                     onClick: (card) => {
                         const stateKey = `details:lastFocusedItem:${this._itemId}`;
                         if (card.dataset.itemId) {
@@ -4356,6 +4645,143 @@ class DetailsPage extends Page {
                             </div>
                         </button>
                     `;
+                }
+            });
+        }
+    }
+
+    /**
+     * Updates anime marker badges (Filler, Mixed, Recap, Audio) on rendered episode rows
+     * and Next Up cards in the active DOM once companion markers finish loading.
+     */
+    _updateEpisodeBadges() {
+        // First synchronize hero header badges
+        this._updateHeroAnimeBadges();
+
+        if (!this._seriesMarkers) return;
+
+        // Skip badge mounting if user settings are disabled
+        const showContent = storage.getItem('pref:detailsShowAnimeContentBadges') === 'true';
+        const showAudio = storage.getItem('pref:detailsShowAudioBadges') === 'true';
+        if (!showContent && !showAudio) return;
+
+        // Resolve parent series object (supporting Series, Season, and nested view modes)
+        const seriesObj = this._parentSeries || (this._item?.Type === 'Series' ? this._item : null);
+
+        // 1. Update Next Up row badges if present (supporting list view and horizontal card row)
+        if (this._nextUp && Array.isArray(this._nextUp)) {
+            this._nextUp.forEach((ep) => {
+                const pills = animeMarkerService.getEpisodePills(ep, this._seriesMarkers, {
+                    series: seriesObj || this._item,
+                    season: this._item?.Type === 'Season' ? this._item : null,
+                    showContentBadges: showContent,
+                    showAudioBadges: showAudio
+                });
+
+                // A. Handle list layout (.episode-row-card)
+                const row = this.$(`.episode-row-card[data-episode-id="${ep.Id}"]`);
+                if (row) {
+                    const meta = row.querySelector('.episode-row-meta');
+                    if (meta) {
+                        const existingPills = meta.querySelector('.anime-pills-row');
+                        if (pills.length > 0) {
+                            const newHtml = animeMarkerService.renderPillsHtml(pills, { compact: true });
+                            if (existingPills) {
+                                existingPills.outerHTML = newHtml;
+                            } else {
+                                meta.insertAdjacentHTML('beforeend', newHtml);
+                            }
+                        } else if (existingPills) {
+                            if (typeof existingPills.remove === 'function') {
+                                existingPills.remove();
+                            } else if (existingPills.parentNode) {
+                                existingPills.parentNode.removeChild(existingPills);
+                            }
+                        }
+                    }
+                }
+
+                // B. Handle card layout (.media-card thumbnail)
+                const card = this.$(`.media-card[data-item-id="${ep.Id}"], .media-card[data-episode-id="${ep.Id}"]`);
+                if (card) {
+                    const cardImage = card.querySelector('.card-image') || card;
+                    const existingPills = card.querySelector('.card-anime-pills');
+                    if (pills.length > 0) {
+                        const newHtml = animeMarkerService.renderPillsHtml(pills, {
+                            compact: true,
+                            className: 'card-anime-pills'
+                        });
+                        if (existingPills) {
+                            existingPills.outerHTML = newHtml;
+                        } else {
+                            cardImage.insertAdjacentHTML('beforeend', newHtml);
+                        }
+                    } else if (existingPills) {
+                        if (typeof existingPills.remove === 'function') {
+                            existingPills.remove();
+                        } else if (existingPills.parentNode) {
+                            existingPills.parentNode.removeChild(existingPills);
+                        }
+                    }
+                }
+            });
+        }
+
+        // 2. Update Season episode rows in vertical list if present
+        if (this._episodes && Array.isArray(this._episodes)) {
+            this._episodes.forEach((ep) => {
+                const pills = animeMarkerService.getEpisodePills(ep, this._seriesMarkers, {
+                    series: seriesObj || this._item,
+                    season: this._item?.Type === 'Season' ? this._item : null,
+                    showContentBadges: showContent,
+                    showAudioBadges: showAudio
+                });
+
+                // A. Handle vertical list layout
+                const row = this.$(`.episode-row-card[data-episode-id="${ep.Id}"]`);
+                if (row) {
+                    const meta = row.querySelector('.episode-row-meta');
+                    if (meta) {
+                        const existingPills = meta.querySelector('.anime-pills-row');
+                        if (pills.length > 0) {
+                            const newHtml = animeMarkerService.renderPillsHtml(pills);
+                            if (existingPills) {
+                                existingPills.outerHTML = newHtml;
+                            } else {
+                                meta.insertAdjacentHTML('beforeend', newHtml);
+                            }
+                        } else if (existingPills) {
+                            if (typeof existingPills.remove === 'function') {
+                                existingPills.remove();
+                            } else if (existingPills.parentNode) {
+                                existingPills.parentNode.removeChild(existingPills);
+                            }
+                        }
+                    }
+                }
+
+                // B. Handle card layout if season renders horizontal cards
+                const card = this.$(`.media-card[data-item-id="${ep.Id}"], .media-card[data-episode-id="${ep.Id}"]`);
+                if (card && card !== row) {
+                    const cardImage = card.querySelector('.card-image') || card;
+                    const existingPills = card.querySelector('.card-anime-pills');
+                    if (pills.length > 0) {
+                        const newHtml = animeMarkerService.renderPillsHtml(pills, {
+                            compact: true,
+                            className: 'card-anime-pills'
+                        });
+                        if (existingPills) {
+                            existingPills.outerHTML = newHtml;
+                        } else {
+                            cardImage.insertAdjacentHTML('beforeend', newHtml);
+                        }
+                    } else if (existingPills) {
+                        if (typeof existingPills.remove === 'function') {
+                            existingPills.remove();
+                        } else if (existingPills.parentNode) {
+                            existingPills.parentNode.removeChild(existingPills);
+                        }
+                    }
                 }
             });
         }
@@ -4776,10 +5202,12 @@ class DetailsPage extends Page {
                 : null,
             // -------------------------------------------------------------
             // Pass option down to CardRenderer indicating if this is the active episode details page
+            // and supplying preloaded series markers for badge generation
             // -------------------------------------------------------------
             renderCard: (ep) =>
                 this._renderMediaCard(ep, true, 'episode', {
-                    isCurrentEpisode: ep.Id === this._itemId
+                    isCurrentEpisode: ep.Id === this._itemId,
+                    seriesMarkers: this._seriesMarkers
                 }),
             focusSectionName: 'more-from-season-section',
             currentIndex: currentEpisodeIndex
@@ -5438,16 +5866,20 @@ class DetailsPage extends Page {
                         let nextUp;
                         if (api.isEmby()) {
                             // On Emby, /Shows/NextUp does not filter by SeriesId.
-                            // We fetch the oldest unplayed episode of the series via /Items instead.
-                            nextUp = await api.getItems({
+                            // Fetch the oldest unplayed episode via /Items, or omit the unplayed filter when rewatching is enabled.
+                            const embyParams = {
                                 ParentId: this._item.Id,
                                 Recursive: true,
                                 IncludeItemTypes: 'Episode',
                                 Limit: 1,
-                                Filters: 'IsUnplayed',
                                 SortBy: 'ParentIndexNumber,IndexNumber',
-                                Fields: 'SeriesThumbImageTag,ParentThumbImageTag,BackdropImageTags,ParentBackdropImageTags'
-                            });
+                                // Include SeriesPrimaryImageTag for complete artwork fallback chains
+                                Fields: 'SeriesPrimaryImageTag,SeriesThumbImageTag,ParentThumbImageTag,BackdropImageTags,ParentBackdropImageTags'
+                            };
+                            if (!PlayerSettings.get('enableRewatchingInNextUp')) {
+                                embyParams.Filters = 'IsUnplayed';
+                            }
+                            nextUp = await api.getItems(embyParams);
                         } else {
                             // On Jellyfin, query next up directly using SeriesId parameter.
                             nextUp = await api.getNextUp({ SeriesId: this._item.Id, Limit: 1 });
@@ -7389,6 +7821,9 @@ class DetailsPage extends Page {
         // race conditions from launching theme playback in the background.
         // --------------------------------------------------------------------
         this._isDestroyed = true;
+        if (this._cancelRowWarm) this._cancelRowWarm();
+        this._cancelRowWarm = null;
+        this._rowWarmQueue = null;
 
         // --------------------------------------------------------------------
         // Stop background ambient theme score loop playback.
@@ -7451,6 +7886,12 @@ class DetailsPage extends Page {
         if (this._onRemoteUserDataChanged) {
             eventBus.off('remote:userdatachanged', this._onRemoteUserDataChanged);
             this._onRemoteUserDataChanged = null;
+        }
+
+        // Clean up anime marker update subscription
+        if (this._markerUnsub) {
+            this._markerUnsub();
+            this._markerUnsub = null;
         }
 
         const currentPath = router.getCurrentPath?.() || '';

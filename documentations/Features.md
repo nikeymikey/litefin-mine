@@ -98,6 +98,7 @@ The player includes 23 modular interactive overlays managed by `OSDController.js
 - **Home Screen (`HomePage.js`)**:
     - Highly configurable section ordering: Continue Watching, Next Up, My Media, Trending Movies, Trending Shows, Suggestions, Live TV Channels.
     - Interactive Hero Carousel with customizable transition styles and simplified indicator dots for enhanced performance.
+    - Optional recommendation rows (off by default via master switch in Settings → Home): "Because you watched" rows based on recently finished titles, plus actor, director, studio and genre rows ranked from a taste profile of recent viewing and favorites. One setting picks how many rows (1-3) each enabled type shows. Rows can be reordered or hidden in the Home layout editor.
     - Configurable collection-based trending rows and merged Next Up / Continue Watching rows.
 - **Library Hub (`LibraryPage.js`)**:
     - High-performance grid views with toggleable infinite scrolling or page-based navigation.
@@ -135,6 +136,7 @@ The player includes 23 modular interactive overlays managed by `OSDController.js
     - Full catalogue search with toggle between Jellyfin library items and Seerr discovery items.
     - Interactive Request Modal (`SeerrRequestModal.js`): request movies, series, or select individual seasons with "Request As" proxy support.
     - Status indicators (Requested, Pending, Available) with direct "Watch in Jellyfin" jump links.
+    - Artwork loads through the Litefin server plugin when it offers Seerr images (`/Litefin/Seerr/Image`), so TVs that can reach Jellyfin but not the internet still show posters and backdrops; otherwise it loads from TMDB.
 - **Intro Skipper**:
     - Automatic skip button overlays for TV show intros and recap segments based on server marker data.
     - Configurable auto-skip rules or manual button presses with auto-hiding triggers.
@@ -144,11 +146,16 @@ The player includes 23 modular interactive overlays managed by `OSDController.js
     - Multi-source ratings badge rendering (IMDb, Rotten Tomatoes, Metacritic, Trakt, Letterboxd, TMDB) across media cards and hero headers.
 - **Local Intros**:
     - Pre-roll cinema trailers and custom intro video sequences executed before main media playback.
+- **Home Screen Sections (`HomeScreenSections.js`)**:
+    - Bundled plugin (Settings → Plugins, off by default) that adds the rows configured in the [Home Screen Sections](https://github.com/IAmParadox27/jellyfin-plugin-home-sections) server plugin to the Home screen (Because You Watched, Genre, Top Ten, Watch Again, My List, Upcoming, Discover and more). Detected for non-admin users too.
+    - Sections Litefin already renders (My Media, Continue Watching, Next Up, Live TV, the per-library Recently Added rows) are skipped, while release-date "Latest" rows and Recently Added Artists are kept; the other rows can be reordered or hidden in the Home layout editor (Settings → Home).
+    - Top Ten rows show rank badges, Upcoming rows (Sonarr / Radarr / Lidarr / Readarr) show the release countdown, and Discover cards open the Seerr details page. Discover rows only appear when Seerr is available in Litefin.
 - **webOS Launch Deep Links (`LaunchTargetManager.js`)**:
     - Other apps can open a title by launching Litefin through `luna://com.webos.applicationManager/launch` with `{ "id": "org.litefin.app", "params": { "tmdbId": 603, "mediaType": "movie" } }` (`mediaType` is `movie` or `tv`; an optional `title` helps find the item on servers that ignore the TMDB id filter).
     - Opens the library item's details page when the library has that TMDB id, otherwise the Seerr details page to request it; works at launch and while Litefin runs, with Back leading to Home.
+    - A launcher with its own "continue watching" row can send the server's item id instead: `{ "itemId": "<item id>", "play": true }` plays that episode or film from its saved position, as the Play key does on a card (a series plays its Next Up); without `play` its details page opens. Sent beside `tmdbId` and `mediaType`, an item the active profile can't see falls back to the TMDB id, and Litefin versions before this open the title as before.
 - **Server Plugin Ecosystem ([Jellyfin](https://github.com/MoazSalem/litefin-plugin) / [Emby](https://github.com/MoazSalem/litefin-plugin-emby))**:
-    - Server-side counterpart proxying Seerr requests, caching TMDB streaming provider catalogs, and serving the Litefin Client plugin (`Litefin.Client.Plugin`).
+    - Server-side counterpart proxying Seerr requests and images, caching TMDB streaming provider catalogs, and serving the Litefin Client plugin (`Litefin.Client.Plugin`).
 
 ---
 

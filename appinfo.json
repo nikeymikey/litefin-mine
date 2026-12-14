@@ -1,6 +1,6 @@
 {
     "id": "tv.mikeytv.app",
-    "version": "2.0.200",
+    "version": "2.12.0",
     "vendor": "MikeyTV",
     "type": "web",
     "main": "index.html",
@@ -17,9 +17,7 @@
     "iconColor": "#120a2e",
     "supportTouchMode": "full",
     "enablePigScreenSaver": false,
-    "screenSaverProperties": {
-        "preferredType": 2
-    },
+    "resolution": "1920x1080",
     "requiredPermissions": [
         "time.query"
     ]

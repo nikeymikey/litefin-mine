@@ -28,17 +28,16 @@ export function getDeviceSpecsData() {
         const ver = caps.androidVersion || platformInfo.androidVersion;
         platformStr = ver ? `Android ${ver}` : 'Android';
     } else if (platformInfo.isWebOS) {
-        platformStr = i18n.t('WebOSValue', [caps.webosVersion]);
+        platformStr = i18n.t('WebOSValue', [caps.webosVersion || platformInfo.webosVersion]);
     } else if (platformInfo.isTizen) {
-        platformStr = i18n.t('TizenValue', [caps.tizenVersion]);
+        platformStr = i18n.t('TizenValue', [caps.tizenVersion || platformInfo.tizenVersion]);
     } else if (platformInfo.isDesktop) {
         platformStr = `Desktop (${platformInfo.operatingSystem || 'Native'})`;
     }
 
     // 2. Resolve target screen geometry and resolution tier
     const screenW =
-        caps.screenWidth ||
-        (typeof window !== 'undefined' ? window.screen?.width || window.innerWidth || 1920 : 1920);
+        caps.screenWidth || (typeof window !== 'undefined' ? window.screen?.width || window.innerWidth || 1920 : 1920);
     const screenH =
         caps.screenHeight ||
         (typeof window !== 'undefined' ? window.screen?.height || window.innerHeight || 1080 : 1080);

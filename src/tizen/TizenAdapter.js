@@ -13,6 +13,7 @@
 import { eventBus } from '../core/EventBus.js';
 import { storage } from '../utils/StorageService.js';
 import { logger } from '../utils/Logger.js';
+import { platformInfo } from '../utils/PlatformInfo.js';
 
 const log = logger.create('TizenAdapter');
 
@@ -67,11 +68,27 @@ const TIZEN_KEYS = {
     MUTE: 449
 };
 
+// After a cold boot, or after 25/50 fps video, Samsung TVs present the web UI at
+// 50 Hz while Chromium renders on a 60 Hz clock: 1 in 6 frames never reaches the
+// screen, so every scroll and focus animation judders. Playing any 60 Hz-family
+// video (24/30/60 fps, or the packaged 15 fps warmup clip) switches the display
+// back to 60 Hz until the next 25/50 fps video, cold boot or standby. No Tizen or
+// Samsung API sets the refresh rate, so the clip plays briefly in a hidden <video>
+// once the first screen is up, after every playback and after a resume (measured
+// on a QN90D, Tizen 9: 50.0 -> 60.0 presented fps).
+const FRAME_RATE_CLIP_DELAY_MS = 1500;
+const FRAME_RATE_CLIP_PLAY_MS = 600;
+const FRAME_RATE_CLIP_MAX_MS = 8000;
+
 class TizenAdapter {
     constructor() {
         this._isTizen = false;
         this._tizenVersion = null;
         this._deviceInfo = null;
+        this._frameRateClip = null;
+        this._frameRateTimerId = null;
+        this._frameRatePending = true;
+        this._frameRateResume = false;
 
         // Detect Tizen environment
         this._detectPlatform();
@@ -79,22 +96,34 @@ class TizenAdapter {
 
     /**
      * Detect if running on Tizen platform
+     * Uses centralized platformInfo single source of truth when available,
+     * falling back safely in isolated VM sandboxes.
      * @private
      */
     _detectPlatform() {
-        // Check for Tizen global object
-        if (typeof tizen !== 'undefined') {
-            this._isTizen = true;
+        if (typeof platformInfo !== 'undefined') {
+            this._isTizen = platformInfo.isTizen;
+            this._tizenVersion = platformInfo.tizenVersion;
+        } else {
+            this._isTizen = typeof tizen !== 'undefined';
+            this._tizenVersion = null;
+        }
 
-            // Try to get Tizen version
+        if (this._isTizen) {
+            // Try to get Tizen app info for diagnostic telemetry
             try {
-                const appInfo = tizen.application.getCurrentApplication().appInfo;
-                log.info(`Running on Tizen (App: ${appInfo.id} v${appInfo.version})`);
+                const appInfo = typeof tizen !== 'undefined' ? tizen.application.getCurrentApplication().appInfo : null;
+                if (appInfo) {
+                    log.info(
+                        `Running on Tizen (App: ${appInfo.id} v${appInfo.version}, OS v${this._tizenVersion || 'unknown'})`
+                    );
+                } else {
+                    log.info(`Running on Tizen OS v${this._tizenVersion || 'unknown'}`);
+                }
             } catch (e) {
-                log.info('Running on Tizen (app info unavailable)');
+                log.info(`Running on Tizen OS v${this._tizenVersion || 'unknown'}`);
             }
         } else {
-            this._isTizen = false;
             log.info('Not running on Samsung Tizen platform');
         }
     }
@@ -127,7 +156,181 @@ class TizenAdapter {
         // Get device info
         this._getDeviceInfo();
 
+        // Keep the display at 60 Hz: after the first screen and after playback
+        eventBus.on('router:navigate', ({ path } = {}) => this._onNavigateForFrameRate(path));
+        // Standby or another app can hand the screen back at 50 Hz while Litefin
+        // keeps running (QN90D: 60 -> 50 Hz after standby), so a resume counts as
+        // a first screen too.
+        eventBus.on('app:hidden', () => {
+            this._frameRateResume = true;
+        });
+        eventBus.on('app:visible', () => {
+            if (!this._frameRateResume) return;
+            this._frameRateResume = false;
+            this._frameRatePending = true;
+            this._onNavigateForFrameRate(((window.location && window.location.hash) || '').replace(/^#/, ''));
+        });
+
         log.info('TizenAdapter initialized');
+    }
+
+    /**
+     * Schedules the 60 Hz clip for the first non-player screen and the first
+     * screen after the player; stops a running clip when playback starts.
+     * @param {string} path - Route path from router:navigate
+     * @private
+     */
+    _onNavigateForFrameRate(path) {
+        if (/^\/?player(\/|$)/.test(path || '')) {
+            this._stopFrameRateClip();
+            this._frameRatePending = true;
+            return;
+        }
+        if (!this._frameRatePending) return;
+        this._frameRatePending = false;
+        clearTimeout(this._frameRateTimerId);
+        this._frameRateTimerId = setTimeout(() => {
+            this._frameRateTimerId = null;
+            this.restoreUiFrameRate();
+        }, FRAME_RATE_CLIP_DELAY_MS);
+    }
+
+    /**
+     * Plays the packaged 15 fps clip muted in a hidden 2px <video> for a moment,
+     * which switches the TV display from 50 Hz back to 60 Hz (see
+     * the note above FRAME_RATE_CLIP_DELAY_MS). Skipped while the player is active.
+     * @returns {boolean} True when the clip was started
+     */
+    restoreUiFrameRate() {
+        if (!this._isTizen || this._frameRateClip) return false;
+        if (storage.getItem('pref:keepDisplay60Hz') === 'false') return false;
+        if (typeof document === 'undefined' || !document.body) return false;
+        const hash = (typeof window !== 'undefined' && window.location && window.location.hash) || '';
+        if (/^#\/?player(\/|$)/.test(hash)) return false;
+
+        let video;
+        try {
+            video = document.createElement('video');
+            video.muted = true;
+            video.playsInline = true;
+            video.setAttribute('aria-hidden', 'true');
+            video.setAttribute(
+                'style',
+                'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:-1'
+            );
+            video.src = this._resolveWarmupVideoUrl();
+            document.body.appendChild(video);
+        } catch (err) {
+            log.warn('TizenAdapter: 60 Hz clip could not start:', err);
+            return false;
+        }
+
+        const clip = { video, timerId: null };
+        this._frameRateClip = clip;
+        const stop = () => this._stopFrameRateClip(clip);
+        clip.timerId = setTimeout(stop, FRAME_RATE_CLIP_MAX_MS);
+        video.addEventListener('playing', () => {
+            clearTimeout(clip.timerId);
+            clip.timerId = setTimeout(stop, FRAME_RATE_CLIP_PLAY_MS);
+        });
+        video.addEventListener('error', stop);
+        try {
+            const played = video.play();
+            if (played && typeof played.catch === 'function') played.catch(stop);
+        } catch (_) {
+            stop();
+        }
+        log.info('TizenAdapter: playing hidden clip to keep the display at 60 Hz');
+        return true;
+    }
+
+    /**
+     * Stops and removes the 60 Hz clip (the given one, or whichever is running).
+     * @param {Object} [clip]
+     * @private
+     */
+    _stopFrameRateClip(clip = this._frameRateClip) {
+        if (!clip || clip !== this._frameRateClip) return;
+        this._frameRateClip = null;
+        clearTimeout(clip.timerId);
+        const video = clip.video;
+        try {
+            video.pause();
+            video.removeAttribute('src');
+            video.load();
+        } catch (_) {
+            // Already released
+        }
+        if (video.parentNode) video.parentNode.removeChild(video);
+    }
+
+    /**
+     * Resolves the local packaged URL for assets/warmup.mp4 without being
+     * corrupted by hash-router fragments or file:// origin quirks on Tizen.
+     * Mirrors i18n._getUrl() directory resolution.
+     *
+     * This is the URL form an HTML5 <video> element resolves against the
+     * WebView document (the 60 Hz clip).
+     *
+     * @returns {string} Resolved URL pointing to assets/warmup.mp4
+     * @private
+     */
+    _resolveWarmupVideoUrl() {
+        let base = '';
+        if (typeof window !== 'undefined' && window.location) {
+            const href = window.location.href || '';
+            const protocol = window.location.protocol || '';
+
+            if (protocol === 'file:') {
+                // Strip hash/query before slicing directory so deep links don't corrupt path
+                const pathOnly = href.split('#')[0].split('?')[0];
+                base = pathOnly.substring(0, pathOnly.lastIndexOf('/') + 1);
+            } else if (window.location.origin && window.location.pathname) {
+                const pageUrl = window.location.origin + window.location.pathname;
+                base = pageUrl.substring(0, pageUrl.lastIndexOf('/') + 1);
+            }
+        }
+        return base + 'assets/warmup.mp4';
+    }
+
+    /**
+     * Forces the WAM compositor on Samsung Tizen to drop hardware video overlay
+     * punch-through planes and re-evaluate the DOM rendering tree for full 60Hz UI.
+     *
+     * When AVPlay renders on Tizen, WAM allocates a dedicated hardware plane
+     * and switches the compositing tree into video overlay mode. When returning to
+     * UI routes, toggling a hardware-accelerated transform forces WAM to release
+     * the punch-through layer and resume 60Hz UI compositing immediately.
+     */
+    resetCompositorLayer() {
+        if (typeof document === 'undefined' || !document.body) {
+            return;
+        }
+
+        try {
+            // Drop any lingering transparency classes from document root and body
+            if (document.documentElement) {
+                document.documentElement.classList.remove('player-active');
+            }
+            document.body.classList.remove('player-active');
+
+            // Momentarily engage hardware layer to force WAM compositor recalculation
+            document.body.style.transform = 'translateZ(0)';
+            void document.body.offsetHeight;
+
+            // Schedule style clearance on subsequent animation frame
+            if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+                window.requestAnimationFrame(() => {
+                    if (document.body) {
+                        document.body.style.transform = '';
+                    }
+                });
+            } else {
+                document.body.style.transform = '';
+            }
+        } catch (_) {
+            // Non-fatal if styling fails in mock or headless environments
+        }
     }
 
     /**

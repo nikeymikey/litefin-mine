@@ -25,6 +25,12 @@
     /* Above sidebar (1000) */
 }
 
+/* The player page never shows a theme's page gradient (.page::before): the page is
+   transparent and above everything, so it would cover the video or flash on close. */
+.page.player-page::before {
+    display: none !important;
+}
+
 /* ==========================================================================
    Loading Overlay & Backdrop Transition Layer
    ========================================================================== */
@@ -100,6 +106,12 @@ html[data-platform="webos"] .player-container {
     height: 100%;
     object-fit: contain;
     background: #000;
+}
+
+/* Keep the webOS <video> element transparent so it does not mask the native
+   hardware video plane rendered behind the Chromium webview. */
+html[data-platform="webos"] .player-container video {
+    background: transparent !important;
 }
 
 /* ExoPlayer Surface Proxy:
@@ -599,7 +611,12 @@ html[data-light-music-player="true"] .audio-subtitle {
     left: 10%;
     right: 10%;
     text-align: center;
-    z-index: 40;
+    /*
+     * Elevate subtitle overlay above OSD controls and background gradient (100)
+     * while staying safely below interactive overlay modals (1000+).
+     * Maintains full contrast and luminance without obscuring controls.
+     */
+    z-index: 150;
     pointer-events: none;
 
     /*
@@ -628,16 +645,39 @@ html[data-light-music-player="true"] .audio-subtitle {
     transition: padding 0.38s cubic-bezier(0.16, 1, 0.3, 1), font-size 0.38s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-/* Secondary Subtitle (Top) */
-.subtitle-overlay.secondary {
-    bottom: auto;
-    top: 10%;
-    -webkit-transform-origin: top center;
-    transform-origin: top center;
+/* Stacking wrapper for concurrent subtitle cues */
+.subtitle-cue {
+    display: block;
+    text-align: center;
 }
 
-.subtitle-overlay.secondary .subtitle-line {
-    opacity: 0.9;
+.subtitle-cue + .subtitle-cue {
+    margin-top: 6px;
+}
+
+/* ==========================================================================
+ * Secondary Subtitle Container & Line Styling
+ * ==========================================================================
+ * Positions the secondary subtitle overlay near the top of the viewport by
+ * default with an anchored transform origin for smooth scaling and dodging.
+ *
+ * Visual Presentation & Opacity:
+ * Secondary subtitles inherit identical visual styling (brightness, hue,
+ * font weight, drop shadow blur/opacity, outline strokes, and text color)
+ * directly from the primary subtitle appearance settings.
+ *
+ * We intentionally avoid setting a diminished opacity (such as 0.9) on the
+ * secondary .subtitle-line element so that its luminance, chromaticity,
+ * and text-shadow depth remain fully consistent with the primary subtitle.
+ * ========================================================================== */
+.subtitle-overlay.secondary {
+    /* Baseline bottom offset for standard placement (anchored from bottom) */
+    bottom: 80%;
+    /* Neutralize top constraint so cues expand upward without jumping */
+    top: auto;
+    /* Anchor scaling transitions to bottom center */
+    -webkit-transform-origin: bottom center;
+    transform-origin: bottom center;
 }
 
 /* ==========================================================================
@@ -668,9 +708,16 @@ html[data-light-music-player="true"] .audio-subtitle {
 }
 
 .subtitle-overlay.pos-top,
-.subtitle-overlay.secondary:not(.pos-bottom),
 .player-page .subtitle-overlay.pos-top,
 .player-container ~ .subtitle-overlay.pos-top {
+    bottom: auto;
+    top: 10%;
+    -webkit-transform-origin: top center;
+    transform-origin: top center;
+}
+
+.subtitle-overlay.secondary:not(.pos-bottom) {
+    /* Upper hemisphere origin for smooth downward dodging and scaling */
     -webkit-transform-origin: top center;
     transform-origin: top center;
 }
@@ -738,6 +785,33 @@ html[data-light-music-player="true"] .audio-subtitle {
 .player-page.osd-active.has-dual-subtitles:not(.osd-dodging-disabled) .subtitle-line,
 .player-container.osd-active.has-dual-subtitles:not(.osd-dodging-disabled) .subtitle-line {
     padding: 6px 13px !important;
+}
+
+/* ==========================================================================
+ * Dynamic Subtitle Shift Luminance & Opacity Protection
+ * ==========================================================================
+ * When on-screen playback controls become active, the OSD container renders
+ * a semi-transparent dark gradient backdrop (z-index: 100) across the bottom.
+ *
+ * To guarantee that shifted text subtitles maintain pristine luminance,
+ * clear white hue, and high contrast against the active playback controls,
+ * the subtitle overlay containers are elevated to z-index: 150 and explicitly
+ * pinned to full 1.0 opacity. This completely prevents the OSD gradient from
+ * dimming or graying out the text.
+ * ========================================================================== */
+.player-page.osd-active .subtitle-overlay,
+.player-page.osd-active .subtitle-overlay.secondary,
+.player-container.osd-active ~ .subtitle-overlay,
+.player-container.osd-active ~ .subtitle-overlay.secondary {
+    z-index: 150 !important;
+    opacity: 1 !important;
+}
+
+.player-page.osd-active .subtitle-overlay .subtitle-line,
+.player-page.osd-active .subtitle-overlay.secondary .subtitle-line,
+.player-container.osd-active ~ .subtitle-overlay .subtitle-line,
+.player-container.osd-active ~ .subtitle-overlay.secondary .subtitle-line {
+    opacity: 1 !important;
 }
 
 /* ==========================================================================
@@ -841,8 +915,8 @@ html[data-layout-tier="ultra-legacy"] .subtitle-overlay {
     left: 10% !important;
     right: 10% !important;
     width: auto !important;
-    /* Elevate above video (0) and below OSD (100) */
-    z-index: 50 !important;
+    /* Elevate above video (0) and OSD background gradient (100) */
+    z-index: 150 !important;
     pointer-events: none !important;
     text-align: center !important;
     -webkit-transform-origin: bottom center !important;

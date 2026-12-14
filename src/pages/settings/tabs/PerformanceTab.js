@@ -11,9 +11,14 @@
 import { storage } from '../../../utils/StorageService.js';
 import { platformInfo } from '../../../utils/PlatformInfo.js';
 import { layoutManager } from '../../../ui/LayoutManager.js';
+import { normalizeScrollPhysics, resolveScrollSmoothingDuration } from '../../../ui/SpringPhysics.js';
 import { PlayerSettings } from '../../../utils/PlayerSettings.js';
 import { i18n } from '../../../utils/i18n.js';
 import { logger } from '../../../utils/Logger.js';
+import { scrollController } from '../../../ui/ScrollController.js';
+import { isCameraSupported } from '../../../ui/CameraAnimator.js';
+import { cssPruner } from '../../../utils/CssPruner.js';
+import { router } from '../../../core/Router.js';
 
 const log = logger.create('PerformanceTab');
 
@@ -53,35 +58,51 @@ export class PerformanceTab {
         const savedReloadPref = storage.getItem('pref:reloadOnResume');
         const reloadOnResumeEnabled = savedReloadPref !== null ? savedReloadPref === 'true' : isTv;
 
-        const vertScrollMode =
-            storage.getItem('pref:verticalScrollMode') || 'native';
+        const vertScrollMode = scrollController.getVerticalScrollMode();
+        // Compositor camera (motion runs off the main thread); offered where Web Animations exist
+        const cameraOption = isCameraSupported()
+            ? [{ value: 'camera', label: i18n.t('ScrollModeCamera') || 'Smooth (Compositor)' }]
+            : [];
         /*
          * Horizontal scrolling mode resolution.
          * Defaults to 'native' (Smooth) across all environments.
          * Eliminates platform-specific fragmentation so all targets share smooth scrolling.
          */
-        const horizScrollMode =
-            storage.getItem('pref:horizontalScrollMode') ||
-            'native';
+        const horizScrollMode = scrollController.getHorizontalScrollMode();
         /*
          * Vertical scroll smoothing duration resolution.
-         * Defaults to 'smooth' for fluid navigation speed and duration.
+         * Defaults to 'instant' on c26 / ancient Chrome and 'smooth' elsewhere.
          */
-        const scrollSmoothing = storage.getItem('pref:scrollSmoothingDuration') || 'smooth';
+        const scrollSmoothing = resolveScrollSmoothingDuration(
+            storage.getItem('pref:scrollSmoothingDuration'),
+            platformInfo.isAncientChrome
+        );
         /*
          * Scroll motion physics engine resolution.
-         * Defaults to velocity-based spring dynamics.
+         * Defaults to 'easing' (classic) on c26 / ancient Chrome and 'spring' elsewhere.
          */
-        const scrollPhysics = storage.getItem('pref:scrollPhysics') || 'spring';
+        const scrollPhysics = normalizeScrollPhysics(
+            storage.getItem('pref:scrollPhysics'),
+            platformInfo.isAncientChrome ? 'easing' : 'spring'
+        );
         const scrollAlignment = storage.getItem('pref:verticalScrollAlignment') || 'bottom';
         const libraryPageSize = storage.getItem('pref:libraryPageSize') || 50;
         const queueEpisodeLimit = PlayerSettings.get('playQueueEpisodeLimit') || 50;
+        // Tizen-only display setting
+        const tizenDisplaySetting = platformInfo.isTizen
+            ? `
+                <div class="setting-item">
+                    <div class="setting-label"><span class="setting-name" data-i18n="LabelKeepDisplay60Hz">${i18n.t('LabelKeepDisplay60Hz') || 'Keep the Display at 60 Hz (Tizen)'}</span><span class="setting-description" data-i18n="KeepDisplay60HzDescription">${i18n.t('KeepDisplay60HzDescription') || 'After startup, standby or 25/50 fps video, some Samsung TVs show the app at 50 Hz, which makes scrolling judder. Plays a short hidden clip to switch the display back to 60 Hz.'}</span></div>
+                    <div class="setting-control"><button class="toggle-switch ${storage.getItem('pref:keepDisplay60Hz') !== 'false' ? 'active' : ''}" id="toggle-keep-display-60hz" tabindex="0"></button></div>
+                </div>
+            `
+            : '';
 
         return `
             <div class="settings-tab-content">
                 <h2 class="content-title" data-i18n="Performance">${i18n.t('Performance') || 'Performance'}</h2>
                 <p class="content-subtitle" data-i18n="PerformanceTabDescription">${i18n.t('PerformanceTabDescription') || 'Optimize memory usage, scrolling animations, cache policies, and rendering speed.'}</p>
-
+${tizenDisplaySetting}
                 <div class="setting-item">
                     <div class="setting-label"><span class="setting-name" data-i18n="LabelReloadOnResume">${i18n.t('LabelReloadOnResume') || 'Reload Page on Resume'}</span><span class="setting-description" data-i18n="ReloadOnResumeDescription">${i18n.t('ReloadOnResumeDescription') || 'Automatically reload the active view when returning from background or waking from sleep.'}</span></div>
                     <div class="setting-control"><button class="toggle-switch ${reloadOnResumeEnabled ? 'active' : ''}" id="toggle-reload-on-resume" tabindex="0"></button></div>
@@ -102,6 +123,7 @@ export class PerformanceTab {
                     <div class="setting-control">${this._renderDropdown(
                         'vertical-scroll-mode-select',
                         [
+                            ...cameraOption,
                             { value: 'current', label: i18n.t('ScrollModeCurrent') || 'Normal (Current)' },
                             { value: 'native', label: i18n.t('ScrollModeNative') || 'Smooth (Native)' },
                             { value: 'gpu', label: i18n.t('ScrollModeGpu') || 'Fast (GPU Accelerated)' },
@@ -115,12 +137,9 @@ export class PerformanceTab {
                     <div class="setting-label"><span class="setting-name" data-i18n="HorizontalScrollMode">${i18n.t('HorizontalScrollMode') || 'Horizontal Scroll Animation'}</span><span class="setting-description" data-i18n="HorizontalScrollModeDescription">${i18n.t('HorizontalScrollModeDescription') || 'Choose how horizontal media row scrolling is animated.'}</span></div>
                     <div class="setting-control">${this._renderDropdown(
                         'horizontal-scroll-mode-select',
+                        // Compositor camera (TV default), Smooth (JS), Fast (GPU CSS transition), Instant
                         [
-                            /*
-                             * Option 1: Smooth (Native container scrolling) - standard default for all targets
-                             * Option 2: Fast (GPU Accelerated translate3d)
-                             * Option 3: Instant (Immediate jump without animation)
-                             */
+                            ...cameraOption,
                             { value: 'native', label: i18n.t('ScrollModeNative') || 'Smooth (Native)' },
                             { value: 'gpu', label: i18n.t('ScrollModeGpu') || 'Fast (GPU Accelerated)' },
                             { value: 'instant', label: i18n.t('ScrollModeInstant') || 'Instant (No Animation)' }
@@ -191,6 +210,28 @@ export class PerformanceTab {
                 </div>
 
                 <div class="setting-item">
+                    <div class="setting-label"><span class="setting-name" data-i18n="LabelLibraryPosterPrefetch">${i18n.t('LabelLibraryPosterPrefetch') || 'Pre-load Library Posters'}</span><span class="setting-description" data-i18n="LibraryPosterPrefetchDescription">${i18n.t('LibraryPosterPrefetchDescription') || 'Loads the posters of the whole page (or the next 100 in infinite scroll) while idle, for smoother scrolling.'}</span></div>
+                    <div class="setting-control"><button class="toggle-switch ${storage.getItem('pref:libraryPosterPrefetch') === 'true' ? 'active' : ''}" id="toggle-library-poster-prefetch" tabindex="0"></button></div>
+                </div>
+
+                <div class="setting-item">
+                    <div class="setting-label"><span class="setting-name" data-i18n="LabelLibraryLoadAllPosters">${i18n.t('LabelLibraryLoadAllPosters') || 'Load All Posters When a Library Opens'}</span><span class="setting-description" data-i18n="LibraryLoadAllPostersDescription">${i18n.t('LibraryLoadAllPostersDescription') || 'Pages with a fixed number of items put every poster in place right after opening, so the first scroll through the page is as smooth as the next ones. Newer TVs only, not in Low VRAM mode.'}</span></div>
+                    <div class="setting-control"><button class="toggle-switch ${storage.getItem('pref:libraryLoadAllPosters') === 'true' ? 'active' : ''}" id="toggle-library-load-all-posters" tabindex="0"></button></div>
+                </div>
+
+                <div class="setting-item">
+                    <div class="setting-label"><span class="setting-name" data-i18n="LabelLibraryFastScroll">${i18n.t('LabelLibraryFastScroll') || 'Library Fast Scrolling'}</span><span class="setting-description" data-i18n="LibraryFastScrollDescription">${i18n.t('LibraryFastScrollDescription') || 'Presses closer together than this count as fast scrolling: posters wait until you stop. Lower it if posters stay empty while you tap at a normal pace.'}</span></div>
+                    <div class="setting-control">${this._renderDropdown(
+                        'library-fast-scroll-select',
+                        [150, 160, 170, 175, 180, 190, 200, 210, 220, 225, 230, 240, 250].map((ms) => ({
+                            value: String(ms),
+                            label: ms === 175 ? `${ms} ms (${i18n.t('Default') || 'Default'})` : `${ms} ms`
+                        })),
+                        storage.getItem('pref:libraryFastScrollMs') || '175'
+                    )}</div>
+                </div>
+
+                <div class="setting-item">
                     <div class="setting-label"><span class="setting-name" data-i18n="LabelPlayQueueEpisodeLimit">${i18n.t('LabelPlayQueueEpisodeLimit') || 'Episode Queue Window Size'}</span><span class="setting-description" data-i18n="PlayQueueEpisodeLimitDescription">${i18n.t('PlayQueueEpisodeLimitDescription') || 'Number of episodes to load into queue around active item.'}</span></div>
                     <div class="setting-control">${this._renderDropdown(
                         'play-queue-episode-limit-select',
@@ -256,6 +297,16 @@ export class PerformanceTab {
                 </div>
 
                 <div class="setting-item">
+                    <div class="setting-label"><span class="setting-name" data-i18n="LabelDisableKeepAlive">${i18n.t('LabelDisableKeepAlive') || 'Rebuild Pages on Back'}</span><span class="setting-description" data-i18n="LabelDisableKeepAliveDescription">${i18n.t('LabelDisableKeepAliveDescription') || 'Rebuild Home and libraries when going back instead of keeping them in memory behind detail pages.'}</span></div>
+                    <div class="setting-control"><button class="toggle-switch ${router.isKeepAliveDisabled() ? 'active' : ''}" id="toggle-disable-keep-alive" tabindex="0"></button></div>
+                </div>
+
+                <div class="setting-item">
+                    <div class="setting-label"><span class="setting-name" data-i18n="LabelDisableCssPruning">${i18n.t('LabelDisableCssPruning') || 'Keep All Style Variants Loaded'}</span><span class="setting-description" data-i18n="LabelDisableCssPruningDescription">${i18n.t('LabelDisableCssPruningDescription') || 'Keep styles of inactive layouts and themes in the style engine (slower focus changes; for troubleshooting).'}</span></div>
+                    <div class="setting-control"><button class="toggle-switch ${storage.getItem('pref:cssPruning') === 'false' ? 'active' : ''}" id="toggle-disable-css-pruning" tabindex="0"></button></div>
+                </div>
+
+                <div class="setting-item">
                     <div class="setting-label"><span class="setting-name" data-i18n="LabelDisableLibraryCache">${i18n.t('LabelDisableLibraryCache') || 'Disable Library Cache'}</span><span class="setting-description" data-i18n="LabelDisableLibraryCacheDescription">${i18n.t('LabelDisableLibraryCacheDescription') || 'Skip caching library content between page visits.'}</span></div>
                     <div class="setting-control"><button class="toggle-switch ${storage.getItem('pref:disableLibraryCache') === 'true' ? 'active' : ''}" id="toggle-disable-library-cache" tabindex="0"></button></div>
                 </div>
@@ -282,6 +333,17 @@ export class PerformanceTab {
 
         const root =
             container || (this.page && typeof this.page.$ === 'function' ? this.page.element : null) || document;
+
+        // Toggle the hidden 60 Hz clip (Tizen only; row is absent on other targets)
+        const keep60HzToggle = root.querySelector('#toggle-keep-display-60hz');
+        if (keep60HzToggle) {
+            this._addListener(keep60HzToggle, 'click', () => {
+                const nextState = storage.getItem('pref:keepDisplay60Hz') === 'false';
+                storage.setItem('pref:keepDisplay60Hz', String(nextState));
+                keep60HzToggle.classList.toggle('active', nextState);
+                log.info(`Keep display at 60 Hz preference set to: ${nextState}`);
+            });
+        }
 
         // Toggle Reload Page on Resume
         const reloadResumeToggle = root.querySelector('#toggle-reload-on-resume');
@@ -330,6 +392,28 @@ export class PerformanceTab {
                 storage.setItem('pref:alphaPickerScrollMode', String(nextState));
                 alphaPickerToggle.classList.toggle('active', nextState);
                 log.info(`Alpha picker quick jump preference set to: ${nextState}`);
+            });
+        }
+
+        // Toggle Load All Posters When a Library Opens
+        const loadAllPostersToggle = root.querySelector('#toggle-library-load-all-posters');
+        if (loadAllPostersToggle) {
+            this._addListener(loadAllPostersToggle, 'click', () => {
+                const nextState = storage.getItem('pref:libraryLoadAllPosters') !== 'true';
+                storage.setItem('pref:libraryLoadAllPosters', String(nextState));
+                loadAllPostersToggle.classList.toggle('active', nextState);
+                log.info(`Library load all posters preference set to: ${nextState}`);
+            });
+        }
+
+        // Toggle Pre-load Library Posters
+        const posterPrefetchToggle = root.querySelector('#toggle-library-poster-prefetch');
+        if (posterPrefetchToggle) {
+            this._addListener(posterPrefetchToggle, 'click', () => {
+                const nextState = storage.getItem('pref:libraryPosterPrefetch') !== 'true';
+                storage.setItem('pref:libraryPosterPrefetch', String(nextState));
+                posterPrefetchToggle.classList.toggle('active', nextState);
+                log.info(`Library poster pre-load preference set to: ${nextState}`);
             });
         }
 
@@ -426,6 +510,32 @@ export class PerformanceTab {
             });
         }
 
+        // Toggle keeping pages alive behind detail pages (Router keep-alive)
+        const keepAliveToggle = root.querySelector('#toggle-disable-keep-alive');
+        if (keepAliveToggle) {
+            this._addListener(keepAliveToggle, 'click', () => {
+                // Flip the resolved state so devices that default to disabled can opt in
+                const nextState = !router.isKeepAliveDisabled();
+                storage.setItem('pref:disableKeepAlive', String(nextState));
+                keepAliveToggle.classList.toggle('active', nextState);
+                log.info(`Disable keep-alive set to: ${nextState}`);
+            });
+        }
+
+        // Toggle style pruning (CssPruner); applies immediately
+        const cssPruningToggle = root.querySelector('#toggle-disable-css-pruning');
+        if (cssPruningToggle) {
+            this._addListener(cssPruningToggle, 'click', () => {
+                const nextState = storage.getItem('pref:cssPruning') !== 'false';
+                storage.setItem('pref:cssPruning', nextState ? 'false' : 'true');
+                cssPruningToggle.classList.toggle('active', nextState);
+                if (nextState) cssPruner.stop();
+                // Same engines as at app start (App.js): modern tier only
+                else if (!platformInfo.isLegacyEngine && platformInfo.layoutTier === 'modern') cssPruner.start();
+                log.info(`Disable CSS pruning set to: ${nextState}`);
+            });
+        }
+
         // Toggle Disable Library Cache
         const disableLibCacheToggle = root.querySelector('#toggle-disable-library-cache');
         if (disableLibCacheToggle) {
@@ -437,6 +547,11 @@ export class PerformanceTab {
                 log.info(`Disable library cache set to: ${nextState}`);
             });
         }
+
+        /*
+         * Performance diagnostics (HUD, collector, and report upload) live
+         * exclusively in the Debug tab via DebugTab controller.
+         */
     }
 
     /**
